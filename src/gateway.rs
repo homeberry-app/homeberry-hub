@@ -1,0 +1,1558 @@
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    extract::{Request, State},
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::any,
+};
+use homeberry_hub::{
+    HubConfig, MAX_ARCHIVE, PairRequest, Result, Store, admin_auth, digest, private_directory,
+    random_secret,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    net::TcpListener,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Semaphore, broadcast};
+
+#[derive(Serialize, Deserialize)]
+struct Identity {
+    certificate: String,
+    key: String,
+    fingerprint: String,
+    hostname: String,
+}
+
+pub use homeberry_sync_relay::presence::PresenceHub;
+
+#[derive(Clone, Debug)]
+struct RelayNotice {
+    vault: String,
+    channel: String,
+}
+
+pub struct RelayEventBus {
+    generation: AtomicU64,
+    recent: Mutex<HashMap<(String, String), u64>>,
+    tx: broadcast::Sender<RelayNotice>,
+}
+
+impl Default for RelayEventBus {
+    fn default() -> Self {
+        let (tx, _) = broadcast::channel(256);
+        Self {
+            generation: AtomicU64::new(0),
+            recent: Mutex::new(HashMap::new()),
+            tx,
+        }
+    }
+}
+
+impl RelayEventBus {
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn subscribe(&self) -> broadcast::Receiver<RelayNotice> {
+        self.tx.subscribe()
+    }
+
+    fn notify(&self, vault: &str, channel: &str) {
+        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut map) = self.recent.lock() {
+            if map.len() >= 1024 {
+                map.clear();
+            }
+            map.insert((vault.to_owned(), channel.to_owned()), generation);
+        }
+        let _ = self.tx.send(RelayNotice {
+            vault: vault.to_owned(),
+            channel: channel.to_owned(),
+        });
+    }
+
+    fn changed_since(&self, vault: &str, channels: &[String], since: u64) -> Vec<String> {
+        let Ok(map) = self.recent.lock() else {
+            return Vec::new();
+        };
+        channels
+            .iter()
+            .filter(|ch| {
+                map.get(&(vault.to_owned(), (*ch).clone()))
+                    .is_some_and(|g| *g > since)
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+pub struct Gateway {
+    pub endpoint: String,
+    pub fingerprint: String,
+    pub alive: Arc<AtomicBool>,
+    pub enrollments: Arc<Mutex<crate::enrollment::Enrollments>>,
+    pub events: crate::events::EventLog,
+    pub sessions: Arc<admin_auth::AdminSessions>,
+    pub presence: Arc<Mutex<PresenceHub>>,
+    pub relay_bus: Arc<RelayEventBus>,
+}
+
+fn identity(directory: &Path) -> Result<Identity> {
+    private_directory(directory)?;
+    let path = directory.join("tls-identity.json");
+    if path.exists() {
+        if fs::symlink_metadata(&path)?.file_type().is_symlink() {
+            return Err("TLS identity cannot be a symbolic link".into());
+        }
+        return Ok(serde_json::from_slice(&fs::read(path)?)?);
+    }
+    let hostname = format!("homeberry-hub-{}.local", &random_secret()?[..16]);
+    let generated = rcgen::generate_simple_self_signed(vec![
+        hostname.clone(),
+        "localhost".into(),
+        "127.0.0.1".into(),
+    ])?;
+    let result = Identity {
+        certificate: generated.cert.pem(),
+        key: generated.signing_key.serialize_pem(),
+        fingerprint: digest(generated.cert.der().as_ref()),
+        hostname,
+    };
+    let staged = directory.join(format!("tls-identity-{}.tmp", random_secret()?));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&staged)?;
+    file.write_all(&serde_json::to_vec(&result)?)?;
+    file.sync_all()?;
+    match fs::hard_link(&staged, &path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            fs::remove_file(staged)?;
+            return Ok(serde_json::from_slice(&fs::read(path)?)?);
+        }
+        Err(error) => return Err(error.into()),
+    }
+    fs::remove_file(staged)?;
+    fs::File::open(directory)?.sync_all()?;
+    Ok(result)
+}
+
+#[derive(Clone)]
+struct Service {
+    directory: PathBuf,
+    slots: Arc<Semaphore>,
+    gateway: Gateway,
+}
+fn error(status: StatusCode, message: &str) -> Response {
+    (status, axum::Json(serde_json::json!({"error": message}))).into_response()
+}
+
+fn header_eq_single(headers: &axum::http::HeaderMap, name: &str, expected: &str) -> bool {
+    let mut values = headers.get_all(name).iter();
+    matches!(values.next().and_then(|v| v.to_str().ok()), Some(val) if val == expected)
+        && values.next().is_none()
+}
+
+fn is_safe_top_level_navigation(
+    method: &axum::http::Method,
+    path: &str,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    matches!(*method, axum::http::Method::GET | axum::http::Method::HEAD)
+        && path == "/"
+        && header_eq_single(headers, "sec-fetch-mode", "navigate")
+        && header_eq_single(headers, "sec-fetch-dest", "document")
+}
+
+fn admin_response(
+    status: StatusCode,
+    body: Vec<u8>,
+    content_type: &'static str,
+    set_cookie: Option<String>,
+) -> Response {
+    let mut response = (status, body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(content_type),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        header::HeaderValue::from_static(
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    if let Some(cookie) = set_cookie
+        && let Ok(val) = header::HeaderValue::from_str(&cookie)
+    {
+        headers.insert(header::SET_COOKIE, val);
+    }
+    response
+}
+
+fn admin_json(status: StatusCode, body: serde_json::Value, set_cookie: Option<String>) -> Response {
+    admin_response(
+        status,
+        serde_json::to_vec(&body).unwrap_or_default(),
+        "application/json",
+        set_cookie,
+    )
+}
+
+fn session_cookie_header(token: &str) -> String {
+    format!(
+        "prism_admin_session={token}; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=604800"
+    )
+}
+
+fn clear_cookie_header() -> String {
+    "prism_admin_session=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0".to_owned()
+}
+
+fn extract_cookie_token(request: &Request) -> Option<String> {
+    for value in request.headers().get_all(header::COOKIE) {
+        if let Ok(raw) = value.to_str()
+            && let Some(token) = admin_auth::extract_session_cookie(raw)
+        {
+            return Some(token);
+        }
+    }
+    None
+}
+
+async fn handle_lan_admin(service: Service, request: Request) -> Response {
+    let path = request.uri().path().to_owned();
+    let method = request.method().clone();
+
+    // Opt-in only: if no admin password is configured, keep HTTPS admin routes completely hidden (404).
+    let dir_check = service.directory.clone();
+    let enabled = tokio::task::spawn_blocking(move || -> Result<bool> {
+        Store::open(&dir_check)?.has_admin_password()
+    })
+    .await;
+    if !matches!(enabled, Ok(Ok(true))) {
+        return error(StatusCode::NOT_FOUND, "not found");
+    }
+
+    // Enforce same-origin browser protection (never enable CORS).
+    // HTTP/1.1 sends the `Host` header; HTTP/2 sends the `:authority` pseudo-header on the URI.
+    let host_headers: Vec<_> = request
+        .headers()
+        .get_all(header::HOST)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    if host_headers.len() > 1 {
+        return admin_json(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "Host header required"}),
+            None,
+        );
+    }
+    let host = host_headers
+        .first()
+        .copied()
+        .or_else(|| request.uri().authority().map(|a| a.as_str()))
+        .unwrap_or("");
+    if host.is_empty() {
+        return admin_json(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "Host header required"}),
+            None,
+        );
+    }
+    let expected_origin = format!("https://{host}");
+    let origins: Vec<_> = request.headers().get_all(header::ORIGIN).iter().collect();
+    let foreign_origin = origins.len() > 1
+        || origins
+            .first()
+            .is_some_and(|h| h.to_str().ok() != Some(expected_origin.as_str()));
+    let foreign_site = !is_safe_top_level_navigation(&method, &path, request.headers())
+        && request
+            .headers()
+            .get_all("sec-fetch-site")
+            .iter()
+            .any(|h| !matches!(h.to_str().ok(), Some("same-origin") | Some("none")));
+    if foreign_origin || foreign_site {
+        return admin_json(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "same-origin admin access required"}),
+            None,
+        );
+    }
+
+    // Static assets (served before auth so the sign-in screen can render cleanly).
+    if matches!(method, axum::http::Method::GET | axum::http::Method::HEAD) {
+        let is_head = method == axum::http::Method::HEAD;
+        match path.as_str() {
+            "/" => {
+                return admin_response(
+                    StatusCode::OK,
+                    if is_head {
+                        Vec::new()
+                    } else {
+                        include_bytes!("../web/index.html").to_vec()
+                    },
+                    "text/html; charset=utf-8",
+                    None,
+                );
+            }
+            "/favicon.ico" | "/admin/favicon.svg" => {
+                return admin_response(
+                    StatusCode::OK,
+                    if is_head {
+                        Vec::new()
+                    } else {
+                        include_bytes!("../web/favicon.svg").to_vec()
+                    },
+                    "image/svg+xml",
+                    None,
+                );
+            }
+            "/admin/app.css" => {
+                return admin_response(
+                    StatusCode::OK,
+                    if is_head {
+                        Vec::new()
+                    } else {
+                        include_bytes!("../web/app.css").to_vec()
+                    },
+                    "text/css; charset=utf-8",
+                    None,
+                );
+            }
+            "/admin/brand-mark.svg" => {
+                return admin_response(
+                    StatusCode::OK,
+                    if is_head {
+                        Vec::new()
+                    } else {
+                        include_bytes!("../web/hub-mark.svg").to_vec()
+                    },
+                    "image/svg+xml",
+                    None,
+                );
+            }
+            "/admin/brand.js" => {
+                return admin_response(
+                    StatusCode::OK,
+                    if is_head {
+                        Vec::new()
+                    } else {
+                        include_bytes!("../web/brand.js").to_vec()
+                    },
+                    "application/javascript",
+                    None,
+                );
+            }
+            "/admin/app.js" => {
+                return admin_response(
+                    StatusCode::OK,
+                    if is_head {
+                        Vec::new()
+                    } else {
+                        include_bytes!("../web/app.js").to_vec()
+                    },
+                    "text/javascript; charset=utf-8",
+                    None,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    // All API routes require the custom X-Prism-Admin header (blocks simple/form CSRF).
+    let has_admin_header = request
+        .headers()
+        .get("x-prism-admin")
+        .and_then(|v| v.to_str().ok())
+        == Some("1");
+    if !has_admin_header {
+        return admin_json(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({"error": "admin request header required"}),
+            None,
+        );
+    }
+
+    // Login endpoint (rate-limited, verifies PBKDF2 password hash, issues HttpOnly Secure cookie).
+    if method == axum::http::Method::POST && path == "/admin/login" {
+        if !service.gateway.sessions.check_rate_limit() {
+            return admin_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                serde_json::json!({"error": "Too many sign-in attempts. Wait a minute and try again."}),
+                None,
+            );
+        }
+        let body =
+            match tokio::time::timeout(Duration::from_secs(5), to_bytes(request.into_body(), 512))
+                .await
+            {
+                Ok(Ok(b)) => b,
+                _ => {
+                    return admin_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": "bounded JSON payload required"}),
+                        None,
+                    );
+                }
+            };
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct LoginPayload {
+            password: String,
+        }
+        let Ok(payload) = serde_json::from_slice::<LoginPayload>(&body) else {
+            return admin_json(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({"error": "invalid sign-in payload"}),
+                None,
+            );
+        };
+        let directory = service.directory.clone();
+        let verified = tokio::task::spawn_blocking(move || -> Result<bool> {
+            Store::open(&directory)?.verify_admin_password(&payload.password)
+        })
+        .await;
+        if matches!(verified, Ok(Ok(true))) {
+            match service.gateway.sessions.create_session() {
+                Ok(token) => {
+                    service.gateway.events.record(
+                        "info",
+                        "admin",
+                        "Admin signed in over LAN HTTPS",
+                    );
+                    return admin_json(
+                        StatusCode::OK,
+                        serde_json::json!({"ok": true}),
+                        Some(session_cookie_header(&token)),
+                    );
+                }
+                Err(_) => {
+                    return admin_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        serde_json::json!({"error": "could not create session"}),
+                        None,
+                    );
+                }
+            }
+        }
+        service.gateway.sessions.record_failure();
+        service
+            .gateway
+            .events
+            .record("warn", "admin", "Failed LAN admin sign-in attempt");
+        return admin_json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({"error": "Incorrect password."}),
+            None,
+        );
+    }
+
+    // Logout endpoint (revokes session cookie if present).
+    if method == axum::http::Method::POST && path == "/admin/logout" {
+        if let Some(token) = extract_cookie_token(&request) {
+            service.gateway.sessions.revoke(&token);
+        }
+        service
+            .gateway
+            .events
+            .record("info", "admin", "Admin signed out of LAN session");
+        return admin_json(
+            StatusCode::OK,
+            serde_json::json!({"ok": true}),
+            Some(clear_cookie_header()),
+        );
+    }
+
+    // All remaining /admin/* endpoints require a valid session cookie.
+    let valid_session = extract_cookie_token(&request)
+        .is_some_and(|token| service.gateway.sessions.validate(&token));
+    if !valid_session {
+        return admin_json(
+            StatusCode::UNAUTHORIZED,
+            serde_json::json!({"error": "Sign in required.", "auth_required": true}),
+            None,
+        );
+    }
+
+    if method == axum::http::Method::GET && path == "/admin/logs" {
+        return admin_json(
+            StatusCode::OK,
+            serde_json::json!({"events": service.gateway.events.recent()}),
+            None,
+        );
+    }
+
+    let body = if method == axum::http::Method::POST {
+        match tokio::time::timeout(Duration::from_secs(5), to_bytes(request.into_body(), 2048))
+            .await
+        {
+            Ok(Ok(b)) => b,
+            _ => {
+                return admin_json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({"error": "bounded JSON payload required"}),
+                    None,
+                );
+            }
+        }
+    } else {
+        axum::body::Bytes::new()
+    };
+
+    let directory = service.directory.clone();
+    let gateway = service.gateway.clone();
+    let outcome = tokio::task::spawn_blocking(move || -> Result<Response> {
+        let mut store = Store::open(&directory)?;
+        let status_json = |store: &mut Store| -> Result<serde_json::Value> {
+            let mut s = store.admin_status()?;
+            s["secure_listener"] = gateway.alive.load(Ordering::SeqCst).into();
+            s["lan_session"] = true.into();
+            Ok(s)
+        };
+        match (method.as_str(), path.as_str()) {
+            ("GET", "/admin/status") => Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None)),
+            ("GET", "/admin/update/check") => match crate::updater::check_for_update(None) {
+                Ok(info) => Ok(admin_json(
+                    StatusCode::OK,
+                    serde_json::to_value(info)?,
+                    None,
+                )),
+                Err(error) => Ok(admin_json(
+                    StatusCode::BAD_GATEWAY,
+                    serde_json::json!({"error": error}),
+                    None,
+                )),
+            },
+            ("POST", "/admin/update/apply") => match crate::updater::apply_update(None, false) {
+                Ok(applied) => {
+                    gateway.events.record(
+                        "info",
+                        "update",
+                        format!("Updated Hub to v{}; restarting service", applied.version),
+                    );
+                    let response = admin_json(
+                        StatusCode::OK,
+                        serde_json::to_value(applied)?,
+                        None,
+                    );
+                    crate::updater::schedule_process_restart();
+                    Ok(response)
+                }
+                Err(error) => Ok(admin_json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({"error": error}),
+                    None,
+                )),
+            },
+            ("GET", p) if p.starts_with("/admin/backups/") => {
+                let parts: Vec<_> = p[15..].split('/').collect();
+                if !(1..=2).contains(&parts.len())
+                    || parts
+                        .iter()
+                        .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    Ok(admin_json(
+                        StatusCode::NOT_FOUND,
+                        serde_json::json!({"error": "not found"}),
+                        None,
+                    ))
+                } else if parts.len() == 1 {
+                    let snapshots = store.recovery_list(parts[0])?;
+                    Ok(admin_json(
+                        StatusCode::OK,
+                        serde_json::json!({"snapshots": snapshots}),
+                        None,
+                    ))
+                } else if let Some(bytes) = store.recovery_get(parts[0], parts[1])? {
+                    Ok(admin_response(
+                        StatusCode::OK,
+                        bytes,
+                        "application/octet-stream",
+                        None,
+                    ))
+                } else {
+                    Ok(admin_json(
+                        StatusCode::NOT_FOUND,
+                        serde_json::json!({"error": "not found"}),
+                        None,
+                    ))
+                }
+            }
+            ("GET", p) if p.starts_with("/admin/pairing/") => {
+                let id = &p[15..];
+                if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    Ok(admin_json(
+                        StatusCode::NOT_FOUND,
+                        serde_json::json!({"error": "not found"}),
+                        None,
+                    ))
+                } else {
+                    let state = store.pairing_status(id)?;
+                    Ok(admin_json(
+                        StatusCode::OK,
+                        serde_json::json!({"state": state}),
+                        None,
+                    ))
+                }
+            }
+            ("POST", "/admin/pairing") => {
+                if gateway.alive.load(Ordering::SeqCst) {
+                    let (secret, expires) = store.create_pairing()?;
+                    let code = format!(
+                        "homeberry-hub:v1|{}|{}|{}|{}",
+                        gateway.endpoint, gateway.fingerprint, secret, expires
+                    );
+                    let qr = qrcode::QrCode::new(code.as_bytes())?
+                        .render::<qrcode::render::svg::Color>()
+                        .min_dimensions(300, 300)
+                        .build();
+                    Ok(admin_json(
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "code": code,
+                            "qr": qr,
+                            "expires": expires,
+                            "id": digest(secret.as_bytes()),
+                        }),
+                        None,
+                    ))
+                } else {
+                    Ok(admin_json(
+                        StatusCode::CONFLICT,
+                        serde_json::json!({"error": "Secure listener is unavailable."}),
+                        None,
+                    ))
+                }
+            }
+            ("POST", "/admin/network/disable") => {
+                store.set_network_enabled(false)?;
+                *gateway.enrollments.lock().unwrap() = crate::enrollment::Enrollments::default();
+                gateway
+                    .events
+                    .record("warn", "admin", "Local connections disabled by admin");
+                Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
+            }
+            ("POST", p) if p.starts_with("/admin/revoke/") => {
+                store.revoke(&p[14..])?;
+                gateway
+                    .events
+                    .record("warn", "admin", "Device access revoked by admin");
+                Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
+            }
+            ("POST", p) if p.starts_with("/admin/theme/") => {
+                store.set_theme_device(&p[13..])?;
+                Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
+            }
+            ("POST", p) if p.starts_with("/admin/devices/") && p.ends_with("/rename") => {
+                let id = &p[15..p.len() - 7];
+                if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Ok(admin_json(
+                        StatusCode::NOT_FOUND,
+                        serde_json::json!({"error": "not found"}),
+                        None,
+                    ));
+                }
+                let parsed = serde_json::from_slice::<serde_json::Value>(&body);
+                let name = parsed
+                    .as_ref()
+                    .ok()
+                    .and_then(|v| v.get("name"))
+                    .and_then(|v| v.as_str());
+                match name {
+                    Some(n) if store.rename_device(id, n).is_ok() => {
+                        gateway
+                            .events
+                            .record("info", "admin", "Device renamed by admin");
+                        Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
+                    }
+                    _ => Ok(admin_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": "Use a device name between 1 and 60 characters."}),
+                        None,
+                    )),
+                }
+            }
+            ("POST", "/admin/config") => {
+                let Ok(config) = serde_json::from_slice::<HubConfig>(&body) else {
+                    return Ok(admin_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": "invalid configuration"}),
+                        None,
+                    ));
+                };
+                if store.configure(config).is_err() {
+                    Ok(admin_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": "Use a Hub name between 1 and 60 characters."}),
+                        None,
+                    ))
+                } else {
+                    Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
+                }
+            }
+            ("POST", "/admin/password") => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct PasswordPayload {
+                    password: Option<String>,
+                }
+                let Ok(payload) = serde_json::from_slice::<PasswordPayload>(&body) else {
+                    return Ok(admin_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": "invalid password payload"}),
+                        None,
+                    ));
+                };
+                let disabling = payload.password.as_deref().unwrap_or("").is_empty();
+                if let Err(err) = store.set_admin_password(payload.password.as_deref()) {
+                    return Ok(admin_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": err.to_string()}),
+                        None,
+                    ));
+                }
+                gateway.sessions.revoke_all();
+                if disabling {
+                    gateway
+                        .events
+                        .record("warn", "admin", "LAN admin access disabled by admin");
+                    Ok(admin_json(
+                        StatusCode::OK,
+                        status_json(&mut store)?,
+                        Some(clear_cookie_header()),
+                    ))
+                } else {
+                    gateway
+                        .events
+                        .record("info", "admin", "LAN admin password updated by admin");
+                    let fresh_cookie = gateway
+                        .sessions
+                        .create_session()
+                        .ok()
+                        .map(|t| session_cookie_header(&t));
+                    Ok(admin_json(
+                        StatusCode::OK,
+                        status_json(&mut store)?,
+                        fresh_cookie,
+                    ))
+                }
+            }
+            _ => Ok(admin_json(
+                StatusCode::NOT_FOUND,
+                serde_json::json!({"error": "not found"}),
+                None,
+            )),
+        }
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(resp)) => resp,
+        _ => admin_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            serde_json::json!({"error": "admin request failed"}),
+            None,
+        ),
+    }
+}
+
+async fn handle(State(service): State<Service>, request: Request) -> Response {
+    let Ok(Ok(_permit)) = tokio::time::timeout(
+        Duration::from_secs(3),
+        service.slots.clone().acquire_owned(),
+    )
+    .await
+    else {
+        service
+            .gateway
+            .events
+            .record("warn", "gateway", "Hub busy (concurrency limit reached)");
+        return error(StatusCode::SERVICE_UNAVAILABLE, "Hub is busy; retry later");
+    };
+    let path = request.uri().path().to_owned();
+    if path == "/" || path == "/favicon.ico" || path.starts_with("/admin/") {
+        return handle_lan_admin(service, request).await;
+    }
+    if request.headers().contains_key(header::ORIGIN)
+        || request.headers().contains_key("sec-fetch-site")
+    {
+        service
+            .gateway
+            .events
+            .record("warn", "gateway", "Rejected browser-origin TLS request");
+        return error(StatusCode::FORBIDDEN, "native clients only");
+    }
+    let method = request.method().clone();
+    let method_label = method.as_str().to_owned();
+    let category = crate::events::route_category(&path);
+    if method == axum::http::Method::POST
+        && (path == "/v1/enroll/request" || path == "/v1/enroll/poll")
+    {
+        let body =
+            match tokio::time::timeout(Duration::from_secs(5), to_bytes(request.into_body(), 4096))
+                .await
+            {
+                Ok(Ok(body)) => body,
+                _ => return error(StatusCode::BAD_REQUEST, "invalid enrollment request"),
+            };
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Enrollment {
+            ticket: String,
+            name: Option<String>,
+        }
+        let input: Enrollment = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid enrollment request"),
+        };
+        // Validate and reserve the bounded request before touching persistent state.
+        let result = if path.ends_with("/request") {
+            let requested = service.gateway.enrollments.lock().unwrap().request(
+                &input.ticket,
+                input.name.as_deref().unwrap_or(""),
+                &service.gateway.fingerprint,
+            );
+            if requested.is_ok() {
+                let directory = service.directory.clone();
+                let ticket = input.ticket.clone();
+                let initial = tokio::task::spawn_blocking(move || {
+                    let mut store = Store::open(&directory)?;
+                    let claim = store.create_initial_pairing(&ticket)?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                        claim,
+                        store.has_paired_devices()?,
+                    ))
+                })
+                .await;
+                let setup_reserved = matches!(&initial, Ok(Ok((None, false))));
+                if let Ok(Ok((Some((secret, expires)), _))) = initial {
+                    let code = format!(
+                        "homeberry-hub:v1|{}|{}|{}|{}",
+                        service.gateway.endpoint, service.gateway.fingerprint, secret, expires
+                    );
+                    let _ = service.gateway.enrollments.lock().unwrap().approve(
+                        &digest(input.ticket.as_bytes()),
+                        code,
+                        expires,
+                    );
+                }
+                if setup_reserved {
+                    Ok(serde_json::json!({"state":"setup_in_progress"}))
+                } else {
+                    service
+                        .gateway
+                        .enrollments
+                        .lock()
+                        .unwrap()
+                        .poll(&input.ticket)
+                }
+            } else {
+                requested
+            }
+        } else {
+            service
+                .gateway
+                .enrollments
+                .lock()
+                .unwrap()
+                .poll(&input.ticket)
+        };
+        let mut response = match result {
+            Ok(value) => (StatusCode::OK, axum::Json(value)).into_response(),
+            Err(_) => error(
+                StatusCode::BAD_REQUEST,
+                "Request unavailable. Try again in five minutes.",
+            ),
+        };
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+        return response;
+    }
+    let relay = path.starts_with("/v1/relay/");
+    let relay_capability = request
+        .headers()
+        .get("X-Prism-Relay-Capability")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let relay_sequence = request
+        .headers()
+        .get("X-Prism-Relay-Sequence")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(0);
+    let remote_access = method == axum::http::Method::GET && path == "/v1/remote-access";
+    let pairing = method == axum::http::Method::POST && path == "/v1/pair";
+    let enrollment_admin = (method == axum::http::Method::GET && path == "/v1/enroll/requests")
+        || (method == axum::http::Method::POST
+            && (path == "/v1/enroll/approve" || path == "/v1/enroll/reject"));
+    if !pairing
+        && !remote_access
+        && !relay
+        && !enrollment_admin
+        && !((method == axum::http::Method::GET || method == axum::http::Method::POST)
+            && (path == "/v1/backups" || path.starts_with("/v1/backups/")))
+        && !(method == axum::http::Method::POST && path == "/v1/appearance")
+    {
+        return error(StatusCode::NOT_FOUND, "not found");
+    }
+    let authorization = request.headers().get_all(header::AUTHORIZATION);
+    if authorization.iter().count() > 1 {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let token = authorization
+        .iter()
+        .next()
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let directory = service.directory.clone();
+    let authorized = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+        let mut store = Store::open(&directory)?;
+        if !store.network_enabled()? {
+            return Err("local connections are disabled".into());
+        }
+        if pairing {
+            Ok(None)
+        } else {
+            store.authorize(token.as_deref().unwrap_or(""))
+        }
+    })
+    .await;
+    let vault = match authorized {
+        Ok(Ok(v)) if pairing || v.is_some() => v,
+        Ok(Ok(None)) => {
+            service.gateway.events.record(
+                "warn",
+                "auth",
+                format!("{method} {category} -> 401 (unauthorized)"),
+            );
+            return error(StatusCode::UNAUTHORIZED, "Hub access unavailable");
+        }
+        Ok(Err(err)) if err.to_string().contains("disabled") => {
+            service.gateway.events.record(
+                "warn",
+                "auth",
+                format!("{method} {category} -> 401 (local connections disabled)"),
+            );
+            return error(StatusCode::UNAUTHORIZED, "Hub access unavailable");
+        }
+        _ => {
+            service.gateway.events.record(
+                "warn",
+                "gateway",
+                format!("{method} {category} -> 503 (storage busy)"),
+            );
+            return error(StatusCode::SERVICE_UNAVAILABLE, "Hub is busy; retry later");
+        }
+    };
+    let limit = if relay {
+        homeberry_hub::MAX_RELAY_BYTES
+    } else if remote_access || pairing || enrollment_admin || path == "/v1/appearance" {
+        4096
+    } else {
+        MAX_ARCHIVE
+    };
+    if request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_some_and(|n| n > limit)
+    {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
+    }
+    let bytes = match tokio::time::timeout(
+        Duration::from_secs(30),
+        to_bytes(request.into_body(), limit),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        _ => return error(StatusCode::BAD_REQUEST, "incomplete or oversized request"),
+    };
+    if method == axum::http::Method::POST && path == "/v1/relay/wait" {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct WaitRequest {
+            channels: Vec<String>,
+            #[serde(default)]
+            since: u64,
+            #[serde(default = "default_wait_timeout_ms")]
+            timeout_ms: u64,
+        }
+        fn default_wait_timeout_ms() -> u64 {
+            20_000
+        }
+        let Some(vault_id) = vault else {
+            return error(StatusCode::UNAUTHORIZED, "unauthorized");
+        };
+        let input: WaitRequest = match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid wait request"),
+        };
+        if input.channels.is_empty()
+            || input.channels.len() > 64
+            || !input
+                .channels
+                .iter()
+                .all(|c| c.len() == 64 && c.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return error(StatusCode::BAD_REQUEST, "invalid relay channel list");
+        }
+        let timeout_ms = input.timeout_ms.clamp(1_000, 25_000);
+        let bus = service.gateway.relay_bus.clone();
+        // Subscribe BEFORE checking recent map so no notification is missed in the race window.
+        let mut rx = bus.subscribe();
+        let immediate = bus.changed_since(&vault_id, &input.channels, input.since);
+        if !immediate.is_empty() {
+            return axum::Json(serde_json::json!({
+                "changed": true,
+                "generation": bus.current_generation(),
+                "channels": immediate,
+            }))
+            .into_response();
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut matched: Vec<String> = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, rx.recv()).await {
+                Ok(Ok(notice)) => {
+                    if notice.vault == vault_id && input.channels.contains(&notice.channel) {
+                        matched.push(notice.channel);
+                        break;
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
+                    matched = bus.changed_since(&vault_id, &input.channels, input.since);
+                    if !matched.is_empty() {
+                        break;
+                    }
+                }
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+            }
+        }
+        return axum::Json(serde_json::json!({
+            "changed": !matched.is_empty(),
+            "generation": bus.current_generation(),
+            "channels": matched,
+        }))
+        .into_response();
+    }
+    let directory = service.directory;
+    let result = tokio::task::spawn_blocking(move || -> Result<Response> {
+        let mut store = Store::open(&directory)?;
+        if !store.network_enabled()? {
+            return Ok(error(StatusCode::FORBIDDEN, "local connections disabled"));
+        }
+        if pairing {
+            let input = serde_json::from_slice::<PairRequest>(&bytes)?;
+            let id = store.pair(input)?;
+            return Ok(
+                axum::Json(serde_json::json!({"vault":id,"name":store.config()?.name}))
+                    .into_response(),
+            );
+        }
+        let vault = vault.ok_or("unauthorized")?;
+        // Authorization is rechecked at storage mutations; revocation must also gate reads.
+        if !store.vault_active(&vault)? {
+            return Ok(error(StatusCode::UNAUTHORIZED, "device access revoked"));
+        }
+        if remote_access {
+            let configuration = match crate::remote_access::read(&directory) {
+                Ok(value) => value,
+                Err(_) => {
+                    return Ok(error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Remote access setup unavailable",
+                    ));
+                }
+            };
+            let mut response =
+                axum::Json(serde_json::json!({"relay": configuration})).into_response();
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store"),
+            );
+            return Ok(response);
+        }
+        if relay {
+            let parts: Vec<_> = path.trim_start_matches("/v1/relay/").split('/').collect();
+            let channel = parts[0];
+            if channel.len() != 64 || !channel.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(error(StatusCode::NOT_FOUND, "not found"));
+            }
+            return match (method.as_str(), parts.as_slice()) {
+                ("GET", [_]) => {
+                    Ok(
+                        axum::Json(store.relay_head(&vault, channel, &relay_capability)?)
+                            .into_response(),
+                    )
+                }
+                ("POST", [_]) => {
+                    let head = store.relay_put(
+                        &vault,
+                        channel,
+                        &relay_capability,
+                        relay_sequence,
+                        &bytes,
+                    )?;
+                    service.gateway.relay_bus.notify(&vault, channel);
+                    Ok(axum::Json(head).into_response())
+                }
+                ("GET", [_, "body"]) => Ok(
+                    match store.relay_body(&vault, channel, &relay_capability)? {
+                        Some(data) => ([(header::CONTENT_TYPE, "application/octet-stream")], data)
+                            .into_response(),
+                        None => error(StatusCode::NOT_FOUND, "relay snapshot unavailable"),
+                    },
+                ),
+                ("POST", [_, "ack"]) => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct Ack {
+                        sequence: i64,
+                        id: String,
+                    }
+                    let ack: Ack = serde_json::from_slice(&bytes)?;
+                    store.relay_ack(&vault, channel, &relay_capability, ack.sequence, &ack.id)?;
+                    Ok(axum::Json(serde_json::json!({"ok":true})).into_response())
+                }
+                ("POST", [_, "revoke"]) => {
+                    store.relay_revoke(&vault, channel, &relay_capability)?;
+                    Ok(axum::Json(serde_json::json!({"ok":true})).into_response())
+                }
+                ("POST", [_, "presence"]) => {
+                    #[derive(Deserialize)]
+                    #[serde(deny_unknown_fields)]
+                    struct PresenceHeartbeat {
+                        sender: String,
+                        #[serde(default)]
+                        ciphertext: Option<String>,
+                        #[serde(default)]
+                        leaving: bool,
+                    }
+                    if bytes.len() > 12 * 1024 {
+                        return Ok(error(
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            "presence payload too large",
+                        ));
+                    }
+                    let input: PresenceHeartbeat = serde_json::from_slice(&bytes)?;
+                    let peers = service
+                        .gateway
+                        .presence
+                        .lock()
+                        .unwrap()
+                        .heartbeat_bound(
+                            channel,
+                            &relay_capability,
+                            &input.sender,
+                            input.ciphertext,
+                            input.leaving,
+                        )?;
+                    Ok(axum::Json(serde_json::json!({"peers": peers})).into_response())
+                }
+                _ => Ok(error(StatusCode::NOT_FOUND, "not found")),
+            };
+        }
+        if enrollment_admin {
+            let mut pending = service.gateway.enrollments.lock().unwrap();
+            if path == "/v1/enroll/requests" {
+                return Ok(
+                    axum::Json(serde_json::json!({"requests":pending.list()})).into_response()
+                );
+            }
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Decision {
+                id: String,
+            }
+            let decision: Decision = serde_json::from_slice(&bytes)?;
+            if path == "/v1/enroll/reject" {
+                pending.reject(&decision.id);
+            } else if pending.waiting(&decision.id) {
+                let (secret, expires) = store.create_discovery_pairing()?;
+                pending.approve(
+                    &decision.id,
+                    format!(
+                        "homeberry-hub:v1|{}|{}|{}|{}",
+                        service.gateway.endpoint, service.gateway.fingerprint, secret, expires
+                    ),
+                    expires,
+                )?;
+            } else {
+                return Ok(error(
+                    StatusCode::NOT_FOUND,
+                    "request expired or already approved",
+                ));
+            }
+            return Ok(axum::Json(serde_json::json!({"ok":true})).into_response());
+        }
+        match (method.as_str(), path.as_str()) {
+            ("POST", "/v1/backups") => Ok(axum::Json(
+                serde_json::json!({"receipt":store.put(&vault,&bytes)?,"durability":"hub-storage"}),
+            )
+            .into_response()),
+            ("GET", "/v1/backups") => Ok(axum::Json(
+                serde_json::json!({"snapshots":store.list(&vault)?,"hub_name":store.config()?.name}),
+            )
+            .into_response()),
+            ("POST", "/v1/hub-name") => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct HubNameUpdate {
+                    name: String,
+                }
+                let update: HubNameUpdate = serde_json::from_slice(&bytes)?;
+                let mut cfg = store.config()?;
+                cfg.name = update.name;
+                store.configure(cfg)?;
+                Ok(axum::Json(serde_json::json!({"hub_name":store.config()?.name})).into_response())
+            }
+            ("POST", "/v1/appearance") => {
+                store.device_appearance(&vault, serde_json::from_slice(&bytes)?)?;
+                Ok(axum::Json(serde_json::json!({"saved":true})).into_response())
+            }
+            ("GET", path) if path.starts_with("/v1/backups/") => {
+                let id = &path[12..];
+                if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Ok(error(StatusCode::NOT_FOUND, "not found"));
+                }
+                Ok(match store.get(&vault, id)? {
+                    Some(data) => (
+                        [(header::CONTENT_TYPE, "application/octet-stream")],
+                        Body::from(data),
+                    )
+                        .into_response(),
+                    None => error(StatusCode::NOT_FOUND, "not found"),
+                })
+            }
+            _ => Ok(error(StatusCode::NOT_FOUND, "not found")),
+        }
+    })
+    .await;
+    let mut response = match result {
+        Ok(Ok(r)) => r,
+        _ => error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Request rejected. Check pairing, access, upload pause or vault capacity.",
+        ),
+    };
+    let status = response.status().as_u16();
+    let level = if status >= 500 {
+        "error"
+    } else if status >= 400 {
+        "warn"
+    } else {
+        "info"
+    };
+    service.gateway.events.record(
+        level,
+        category,
+        format!("{method_label} {category} -> {status}"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+pub fn start(directory: &Path, address: &str, events: crate::events::EventLog) -> Result<Gateway> {
+    let identity = identity(directory)?;
+    let mut display_name = Store::open(directory)?.config()?.name;
+    while display_name.len() > 48 {
+        display_name.pop();
+    }
+    let listener = TcpListener::bind(address)?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let endpoint = format!("https://{}:{port}", identity.hostname);
+    let gateway = Gateway {
+        endpoint,
+        fingerprint: identity.fingerprint,
+        alive: Arc::new(AtomicBool::new(false)),
+        enrollments: Arc::new(Mutex::new(crate::enrollment::Enrollments::default())),
+        events,
+        sessions: Arc::new(admin_auth::AdminSessions::default()),
+        presence: Arc::new(Mutex::new(PresenceHub::default())),
+        relay_bus: Arc::new(RelayEventBus::default()),
+    };
+    let copy = gateway.clone();
+    let directory = directory.to_path_buf();
+    let (ready_send, ready_receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        struct AliveGuard(Arc<AtomicBool>);
+        impl Drop for AliveGuard {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = AliveGuard(copy.alive.clone());
+        let outcome = (|| -> Result<()> {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let config = axum_server::tls_rustls::RustlsConfig::from_pem(
+                    identity.certificate.into_bytes(),
+                    identity.key.into_bytes(),
+                )
+                .await?;
+                let daemon = mdns_sd::ServiceDaemon::new()?;
+                let mut info = mdns_sd::ServiceInfo::new(
+                    "_prism-hub._tcp.local.",
+                    &display_name,
+                    &format!("{}.", identity.hostname),
+                    "",
+                    port,
+                    &[
+                        ("protocol", "1"),
+                        ("fingerprint", copy.fingerprint.as_str()),
+                    ][..],
+                )?
+                .enable_addr_auto();
+                // Advertise only addresses served by the IPv4 listener.
+                info.set_interfaces(vec![mdns_sd::IfKind::IPv4]);
+                daemon.register(info)?;
+                copy.events.record(
+                    "info",
+                    "mdns",
+                    format!("Advertised _prism-hub._tcp.local. on port {port}"),
+                );
+                let app = Router::new().fallback(any(handle)).with_state(Service {
+                    directory,
+                    slots: Arc::new(Semaphore::new(32)),
+                    gateway: copy.clone(),
+                });
+                let mut server = axum_server::from_tcp_rustls(listener, config)?;
+                copy.alive.store(true, Ordering::SeqCst);
+                copy.events.record(
+                    "info",
+                    "gateway",
+                    format!("TLS 1.3 phone listener ready on port {port}"),
+                );
+                let _ = ready_send.send(true);
+                server
+                    .http_builder()
+                    .http1()
+                    .timer(hyper_util::rt::TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(10));
+                let result = server.serve(app.into_make_service()).await;
+                let _ = daemon.shutdown();
+                result?;
+                Result::Ok(())
+            })
+        })();
+        copy.alive.store(false, Ordering::SeqCst);
+        if let Err(error) = outcome {
+            copy.events
+                .record("error", "gateway", "TLS listener stopped unexpectedly");
+            let _ = ready_send.send(false);
+            eprintln!("Hub secure listener stopped: {error}");
+        }
+    });
+    if !ready_receive.recv_timeout(Duration::from_secs(15))? {
+        return Err("secure listener could not start".into());
+    }
+    Ok(gateway)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_service() -> (tempfile::TempDir, Service) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        store
+            .set_admin_password(Some("test-admin-pass-1234"))
+            .unwrap();
+        let service = Service {
+            directory: dir.path().to_path_buf(),
+            slots: Arc::new(Semaphore::new(4)),
+            gateway: Gateway {
+                endpoint: "https://127.0.0.1:8789".into(),
+                fingerprint: "test-fingerprint".into(),
+                alive: Arc::new(AtomicBool::new(true)),
+                enrollments: Arc::new(Mutex::new(crate::enrollment::Enrollments::default())),
+                events: crate::events::EventLog::default(),
+                sessions: Arc::new(admin_auth::AdminSessions::default()),
+                presence: Arc::new(Mutex::new(PresenceHub::default())),
+                relay_bus: Arc::new(RelayEventBus::default()),
+            },
+        };
+        (dir, service)
+    }
+
+    async fn send_admin_request(
+        service: &Service,
+        method: axum::http::Method,
+        uri: &str,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, String) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:8789");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let req = builder.body(Body::empty()).unwrap();
+        let resp = handle_lan_admin(service.clone(), req).await;
+        let status = resp.status();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    #[tokio::test]
+    async fn top_level_document_navigation_allows_same_site_and_cross_site() {
+        let (_dir, service) = test_service();
+
+        let (status, body) = send_admin_request(
+            &service,
+            axum::http::Method::GET,
+            "/",
+            &[
+                ("sec-fetch-site", "same-site"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<!doctype html>") || body.contains("<!DOCTYPE html>"));
+
+        let (status, _) = send_admin_request(
+            &service,
+            axum::http::Method::GET,
+            "/",
+            &[
+                ("sec-fetch-site", "cross-site"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, body) = send_admin_request(
+            &service,
+            axum::http::Method::HEAD,
+            "/",
+            &[
+                ("sec-fetch-site", "same-site"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn mutating_and_api_requests_reject_foreign_fetch_sites() {
+        let (_dir, service) = test_service();
+
+        // Non-navigation fetch to `/` with same-site must still be rejected.
+        let (status, body) = send_admin_request(
+            &service,
+            axum::http::Method::GET,
+            "/",
+            &[
+                ("sec-fetch-site", "same-site"),
+                ("sec-fetch-mode", "cors"),
+                ("sec-fetch-dest", "empty"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("same-origin admin access required"));
+
+        // Mutating POST to admin API with cross-site or same-site must be rejected.
+        for site in ["same-site", "cross-site"] {
+            let (status, body) = send_admin_request(
+                &service,
+                axum::http::Method::POST,
+                "/admin/auth/login",
+                &[
+                    ("sec-fetch-site", site),
+                    ("sec-fetch-mode", "cors"),
+                    ("x-prism-admin", "1"),
+                ],
+            )
+            .await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert!(body.contains("same-origin admin access required"));
+        }
+
+        // Even a top-level navigation to an admin API endpoint must be rejected.
+        let (status, body) = send_admin_request(
+            &service,
+            axum::http::Method::GET,
+            "/admin/status",
+            &[
+                ("sec-fetch-site", "same-site"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("same-origin admin access required"));
+
+        // POST / even with navigate/document headers must be rejected.
+        let (status, body) = send_admin_request(
+            &service,
+            axum::http::Method::POST,
+            "/",
+            &[
+                ("sec-fetch-site", "same-site"),
+                ("sec-fetch-mode", "navigate"),
+                ("sec-fetch-dest", "document"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.contains("same-origin admin access required"));
+    }
+}

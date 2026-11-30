@@ -1,0 +1,137 @@
+name: Release Homeberry Hub
+
+on:
+  push:
+    tags:
+      - "v*"
+      - "hub-v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.5)"
+        required: true
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  release-tarballs:
+    name: Build Prebuilt Hub Tarballs
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Package Hub binary
+        run: ./scripts/package-hub.sh "${{ matrix.target }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homeberry-hub-${{ matrix.target }}
+          path: target/hub-packages/homeberry-hub-${{ matrix.target }}.tar.gz
+
+  docker:
+    name: Build & Push Multi-Arch Docker Image
+    needs: release-tarballs
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: docker-assets
+          pattern: homeberry-hub-*linux-gnu
+          merge-multiple: true
+      - name: Unpack binaries for Docker Buildx
+        run: |
+          mkdir -p dist/amd64 dist/arm64
+          tar -xzf docker-assets/homeberry-hub-x86_64-unknown-linux-gnu.tar.gz -C dist/amd64 homeberry-hub
+          tar -xzf docker-assets/homeberry-hub-aarch64-unknown-linux-gnu.tar.gz -C dist/arm64 homeberry-hub
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/homeberry-app/homeberry-hub
+          tags: |
+            type=raw,value=latest
+            type=ref,event=tag
+            type=sha,prefix=sha-
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.prebuilt
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  publish-release:
+    name: Publish GitHub Release & Manifest
+    needs: release-tarballs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: homeberry-hub-*
+          merge-multiple: true
+      - name: Generate manifest.json and SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, datetime
+
+          tag = os.environ["RELEASE_TAG"]
+          version = tag.removeprefix("hub-v").removeprefix("v")
+          assets_dir = pathlib.Path("release-assets")
+          targets = {}
+          checksum_lines = []
+
+          for path in sorted(assets_dir.glob("homeberry-hub-*.tar.gz")):
+              target = path.name.removeprefix("homeberry-hub-").removesuffix(".tar.gz")
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              checksum_lines.append(f"{digest}  {path.name}")
+              targets[target] = {
+                  "url": f"https://github.com/homeberry-app/homeberry-hub/releases/download/{tag}/{path.name}",
+                  "sha256": digest,
+              }
+
+          manifest = {
+              "version": version,
+              "tag": tag,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "notes": f"Homeberry Hub {version} release.",
+              "targets": targets,
+          }
+          (assets_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+          (assets_dir / "SHA256SUMS.txt").write_text("\n".join(checksum_lines) + "\n")
+          PY
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/* --clobber
+          else
+            gh release create "$RELEASE_TAG" release-assets/* \
+              --title "Homeberry Hub ${RELEASE_TAG#hub-}" \
+              --generate-notes
+          fi

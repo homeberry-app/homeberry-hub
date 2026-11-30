@@ -1,0 +1,23 @@
+# syntax=docker/dockerfile:1
+
+FROM ubuntu:24.04 AS runtime
+ARG TARGETARCH
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home --home-dir /data --shell /usr/sbin/nologin homeberry
+
+COPY dist/${TARGETARCH}/homeberry-hub /usr/local/bin/homeberry-hub
+RUN chmod 0755 /usr/local/bin/homeberry-hub \
+    && ln -s /usr/local/bin/homeberry-hub /usr/local/bin/prism-hub
+
+USER homeberry
+WORKDIR /data
+VOLUME ["/data"]
+
+EXPOSE 8787 8789
+ENV HOMEBERRY_HUB_TLS_BIND=0.0.0.0:8789
+
+ENTRYPOINT ["/usr/local/bin/homeberry-hub"]
+CMD ["serve-household", "/data", "127.0.0.1:8787"]
