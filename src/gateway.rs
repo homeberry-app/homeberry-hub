@@ -1095,8 +1095,10 @@ async fn handle(State(service): State<Service>, request: Request) -> Response {
             return Ok(error(StatusCode::UNAUTHORIZED, "device access revoked"));
         }
         if remote_access {
+            let direct_endpoint = crate::remote_access::detect_direct_endpoint();
             let configuration = match crate::remote_access::read(&directory) {
                 Ok(value) => value,
+                Err(_) if direct_endpoint.is_some() => None,
                 Err(_) => {
                     return Ok(error(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -1104,8 +1106,11 @@ async fn handle(State(service): State<Service>, request: Request) -> Response {
                     ));
                 }
             };
-            let mut response =
-                axum::Json(serde_json::json!({"relay": configuration})).into_response();
+            let mut response = axum::Json(serde_json::json!({
+                "directEndpoint": direct_endpoint,
+                "relay": configuration
+            }))
+            .into_response();
             response.headers_mut().insert(
                 header::CACHE_CONTROL,
                 header::HeaderValue::from_static("no-store"),
