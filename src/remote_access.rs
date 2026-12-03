@@ -13,13 +13,29 @@ pub struct Configuration {
     trusted_certificate: Option<String>,
 }
 
+impl Configuration {
+    pub fn new(
+        endpoint: String,
+        route: String,
+        token: String,
+        trusted_certificate: Option<String>,
+    ) -> Self {
+        Self {
+            endpoint,
+            route,
+            token,
+            trusted_certificate,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct DirectRemoteFile {
     endpoint: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct RemoteAccessStatus {
     pub effective_endpoint: Option<String>,
     pub source: &'static str,
@@ -27,6 +43,8 @@ pub struct RemoteAccessStatus {
     pub detected_endpoint: Option<String>,
     pub detected_source: Option<&'static str>,
     pub lan_port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay: Option<crate::relay_connector::RelayStatus>,
 }
 
 /// Validates a direct HTTPS remote endpoint (explicit port, no credentials/path/query/fragment).
@@ -143,11 +161,27 @@ fn detect_automatic_endpoint() -> (Option<String>, Option<&'static str>) {
 }
 
 /// Computes the full remote access status for the admin dashboard and device distribution.
+#[cfg(test)]
 pub fn status(directory: &Path) -> RemoteAccessStatus {
+    status_with_relay(directory, None)
+}
+
+pub fn status_with_relay(
+    directory: &Path,
+    relay_status: Option<crate::relay_connector::RelayStatus>,
+) -> RemoteAccessStatus {
     let custom_endpoint = read_custom_direct_endpoint(directory).ok().flatten();
     let (detected_endpoint, detected_source) = detect_automatic_endpoint();
+    let relay_endpoint = relay_status
+        .as_ref()
+        .filter(|r| r.enabled)
+        .and_then(|r| r.endpoint.clone())
+        .or_else(|| read(directory).ok().flatten().map(|c| c.endpoint));
+
     let (effective_endpoint, source) = if let Some(custom) = custom_endpoint.clone() {
         (Some(custom), "custom")
+    } else if let Some(relay_ep) = relay_endpoint {
+        (Some(relay_ep), "relay")
     } else if let (Some(detected), Some(src)) = (detected_endpoint.clone(), detected_source) {
         (Some(detected), src)
     } else {
@@ -160,12 +194,56 @@ pub fn status(directory: &Path) -> RemoteAccessStatus {
         detected_endpoint,
         detected_source,
         lan_port: 8789,
+        relay: relay_status,
     }
 }
 
 /// Resolves the effective direct remote endpoint advertised to paired devices on `/v1/remote-access`.
+/// When Homeberry Relay is explicitly enabled and no custom direct endpoint is configured,
+/// returns `None` so paired devices pick up the relay route cleanly.
 pub fn resolve_direct_endpoint(directory: &Path) -> Option<String> {
-    status(directory).effective_endpoint
+    if let Ok(Some(custom)) = read_custom_direct_endpoint(directory) {
+        return Some(custom);
+    }
+    if read(directory).ok().flatten().is_some() {
+        return None;
+    }
+    detect_automatic_endpoint().0
+}
+
+pub fn write_relay_access(directory: &Path, config: &Configuration) -> Result<()> {
+    let payload = serde_json::to_vec_pretty(config)?;
+    let path = directory.join("relay-access.json");
+    let temp = directory.join("relay-access.json.tmp");
+    let mut file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&temp)?
+        }
+        #[cfg(not(unix))]
+        {
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&temp)?
+        }
+    };
+    file.write_all(&payload)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temp, &path)?;
+    Ok(())
+}
+
+pub fn clear_relay_access(directory: &Path) {
+    let _ = fs::remove_file(directory.join("relay-access.json"));
 }
 
 fn detect_tailscale_funnel_endpoint() -> Option<String> {

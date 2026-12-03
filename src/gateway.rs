@@ -106,6 +106,7 @@ pub struct Gateway {
     pub sessions: Arc<admin_auth::AdminSessions>,
     pub presence: Arc<Mutex<PresenceHub>>,
     pub relay_bus: Arc<RelayEventBus>,
+    pub relay_connector: Arc<crate::relay_connector::RelayConnectorManager>,
 }
 
 fn identity(directory: &Path) -> Result<Identity> {
@@ -614,7 +615,10 @@ async fn handle_lan_admin(service: Service, request: Request) -> Response {
             let mut s = store.admin_status()?;
             s["secure_listener"] = gateway.alive.load(Ordering::SeqCst).into();
             s["lan_session"] = true.into();
-            s["remote_access"] = serde_json::to_value(crate::remote_access::status(&directory))?;
+            s["remote_access"] = serde_json::to_value(crate::remote_access::status_with_relay(
+                &directory,
+                Some(gateway.relay_connector.status()),
+            ))?;
             Ok(s)
         };
         match (method.as_str(), path.as_str()) {
@@ -824,6 +828,65 @@ async fn handle_lan_admin(service: Service, request: Request) -> Response {
                             } else {
                                 "Remote access reset to automatic detection"
                             },
+                        );
+                        Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
+                    }
+                    Err(err) => Ok(admin_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": err.to_string()}),
+                        None,
+                    )),
+                }
+            }
+            ("POST", "/admin/remote-access/relay/enable") => {
+                #[derive(Deserialize, Default)]
+                #[serde(deny_unknown_fields)]
+                struct RelayEnablePayload {
+                    #[serde(default)]
+                    api_url: Option<String>,
+                    #[serde(default)]
+                    enrollment_token: Option<String>,
+                }
+                let payload = if body.is_empty() {
+                    RelayEnablePayload::default()
+                } else {
+                    match serde_json::from_slice::<RelayEnablePayload>(&body) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            return Ok(admin_json(
+                                StatusCode::BAD_REQUEST,
+                                serde_json::json!({"error": "invalid relay enable payload"}),
+                                None,
+                            ));
+                        }
+                    }
+                };
+                match gateway.relay_connector.enable_blocking(
+                    payload.api_url.as_deref(),
+                    payload.enrollment_token.as_deref(),
+                ) {
+                    Ok(cfg) => {
+                        gateway.events.record(
+                            "info",
+                            "relay",
+                            format!("Away-from-home relay enabled ({})", cfg.endpoint),
+                        );
+                        Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
+                    }
+                    Err(err) => Ok(admin_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": err.to_string()}),
+                        None,
+                    )),
+                }
+            }
+            ("POST", "/admin/remote-access/relay/disable") => {
+                match gateway.relay_connector.disable_blocking() {
+                    Ok(()) => {
+                        gateway.events.record(
+                            "info",
+                            "relay",
+                            "Away-from-home relay disabled",
                         );
                         Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
                     }
@@ -1438,6 +1501,7 @@ pub fn start(directory: &Path, address: &str, events: crate::events::EventLog) -
         sessions: Arc::new(admin_auth::AdminSessions::default()),
         presence: Arc::new(Mutex::new(PresenceHub::default())),
         relay_bus: Arc::new(RelayEventBus::default()),
+        relay_connector: crate::relay_connector::RelayConnectorManager::new(directory),
     };
     let copy = gateway.clone();
     let directory = directory.to_path_buf();
@@ -1504,6 +1568,7 @@ pub fn start(directory: &Path, address: &str, events: crate::events::EventLog) -
                 });
                 let mut server = axum_server::from_tcp_rustls(listener, config)?;
                 copy.alive.store(true, Ordering::SeqCst);
+                copy.relay_connector.spawn_loop(port, copy.events.clone());
                 copy.events.record(
                     "info",
                     "gateway",
@@ -1557,6 +1622,7 @@ mod tests {
                 sessions: Arc::new(admin_auth::AdminSessions::default()),
                 presence: Arc::new(Mutex::new(PresenceHub::default())),
                 relay_bus: Arc::new(RelayEventBus::default()),
+                relay_connector: crate::relay_connector::RelayConnectorManager::new(dir.path()),
             },
         };
         (dir, service)

@@ -2,6 +2,7 @@ mod enrollment;
 mod events;
 mod gateway;
 mod install;
+mod relay_connector;
 mod remote_access;
 mod updater;
 use homeberry_hub::{HubConfig, MAX_ARCHIVE, Result, Store};
@@ -417,6 +418,76 @@ fn handle(
                             ),
                         }
                     }
+                    (&Method::Post, "/admin/remote-access/relay/enable") => {
+                        let Some(g) = gateway else {
+                            json(
+                                request,
+                                503,
+                                serde_json::json!({"error":"secure LAN gateway must be active before enabling remote relay"}),
+                            );
+                            return Ok(());
+                        };
+                        use std::io::Read;
+                        let mut bytes = Vec::new();
+                        request.as_reader().take(2049).read_to_end(&mut bytes)?;
+                        #[derive(serde::Deserialize, Default)]
+                        #[serde(deny_unknown_fields)]
+                        struct RelayEnablePayload {
+                            #[serde(default)]
+                            api_url: Option<String>,
+                            #[serde(default)]
+                            enrollment_token: Option<String>,
+                        }
+                        let payload = if bytes.is_empty() {
+                            Ok(RelayEnablePayload::default())
+                        } else {
+                            serde_json::from_slice::<RelayEnablePayload>(&bytes)
+                        };
+                        match payload {
+                            Ok(payload) => match g.relay_connector.enable_blocking(
+                                payload.api_url.as_deref(),
+                                payload.enrollment_token.as_deref(),
+                            ) {
+                                Ok(cfg) => {
+                                    events.record(
+                                        "info",
+                                        "relay",
+                                        format!("Away-from-home relay enabled ({})", cfg.endpoint),
+                                    );
+                                    json(request, 200, admin_status(store, directory, gateway)?);
+                                }
+                                Err(err) => json(
+                                    request,
+                                    400,
+                                    serde_json::json!({"error": err.to_string()}),
+                                ),
+                            },
+                            Err(_) => json(
+                                request,
+                                400,
+                                serde_json::json!({"error":"invalid relay enable payload"}),
+                            ),
+                        }
+                    }
+                    (&Method::Post, "/admin/remote-access/relay/disable") => {
+                        let Some(g) = gateway else {
+                            json(
+                                request,
+                                503,
+                                serde_json::json!({"error":"secure LAN gateway unavailable"}),
+                            );
+                            return Ok(());
+                        };
+                        match g.relay_connector.disable_blocking() {
+                            Ok(()) => {
+                                events.record("info", "relay", "Away-from-home relay disabled");
+                                json(request, 200, admin_status(store, directory, gateway)?);
+                            }
+                            Err(err) => {
+                                json(request, 400, serde_json::json!({"error": err.to_string()}))
+                            }
+                        }
+                    }
                     (&Method::Post, "/admin/password") => {
                         if !request.headers().iter().any(|h| {
                             h.field.equiv("Content-Type") && h.value.as_str() == "application/json"
@@ -593,7 +664,10 @@ fn admin_status(
     status["secure_listener"] = gateway
         .is_some_and(|g| g.alive.load(std::sync::atomic::Ordering::SeqCst))
         .into();
-    status["remote_access"] = serde_json::to_value(remote_access::status(directory))?;
+    status["remote_access"] = serde_json::to_value(remote_access::status_with_relay(
+        directory,
+        gateway.map(|g| g.relay_connector.status()),
+    ))?;
     if let Some(ip) = install::detect_lan_ipv4() {
         status["lan_url"] = format!("https://{ip}:8789/").into();
     }
@@ -717,6 +791,7 @@ fn run() -> Result<()> {
 }
 
 fn main() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     if let Err(error) = run() {
         eprintln!("{}: {error}", homeberry_hub::brand::HUB_NAME);
         std::process::exit(1);
