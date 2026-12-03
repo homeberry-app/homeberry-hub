@@ -1,0 +1,27 @@
+#cloud-config
+# Homeberry Hub — Zero-Touch Appliance Cloud-Init Configuration
+#
+# Flash onto Raspberry Pi OS Lite, Ubuntu Server ARM64, Armbian, or a Proxmox VM.
+# On first boot this installs the checksum-verified Homeberry Hub native binary,
+# configures a hardened systemd service, locks down the firewall to LAN TLS + mDNS,
+# and advertises the Hub via Bonjour so your iPhone/iPad/Mac can claim it immediately.
+
+hostname: homeberry-hub
+manage_etc_hosts: true
+
+package_update: true
+packages:
+  - curl
+  - ca-certificates
+  - avahi-daemon
+  - ufw
+
+runcmd:
+  - systemctl enable --now avahi-daemon
+  - ufw allow 22/tcp comment 'SSH administration'
+  - ufw allow 8789/tcp comment 'Homeberry Hub encrypted TLS gateway & LAN PWA'
+  - ufw allow 5353/udp comment 'mDNS / Bonjour discovery'
+  - ufw --force enable
+  - curl -fsSL https://github.com/homeberry-app/homeberry-hub/releases/latest/download/install.sh | sh -s -- --system
+
+final_message: "Homeberry Hub appliance is ready. Open Homeberry -> Settings -> Homeberry Hub on your home Wi-Fi to claim this Hub."

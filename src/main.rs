@@ -9,13 +9,26 @@ use std::{env, net::SocketAddr, path::Path};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 fn reply(request: Request, status: u16, body: Vec<u8>, content_type: &str) {
-    let response = Response::from_data(body)
+    reply_with_headers(request, status, body, content_type, &[]);
+}
+
+fn reply_with_headers(
+    request: Request,
+    status: u16,
+    body: Vec<u8>,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+) {
+    let mut response = Response::from_data(body)
         .with_status_code(status)
         .with_header(Header::from_bytes("Content-Type", content_type).unwrap())
         .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
         .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap())
-        .with_header(Header::from_bytes("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'").unwrap())
+        .with_header(Header::from_bytes("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'").unwrap())
         .with_header(Header::from_bytes("Referrer-Policy", "no-referrer").unwrap());
+    for (name, value) in extra_headers {
+        response = response.with_header(Header::from_bytes(*name, *value).unwrap());
+    }
     let _ = request.respond(response);
 }
 
@@ -57,6 +70,8 @@ fn handle(
     let host = supplied_hosts[0].value.as_str().to_owned();
     if request.url() == "/"
         || request.url() == "/favicon.ico"
+        || request.url() == "/manifest.webmanifest"
+        || request.url() == "/sw.js"
         || request.url().starts_with("/admin/")
     {
         // Local OS users administer this development service. Reject browser cross-origin
@@ -124,6 +139,43 @@ fn handle(
                 200,
                 include_bytes!("../web/brand.js").to_vec(),
                 "application/javascript",
+            ),
+            (&Method::Get, "/manifest.webmanifest") => reply(
+                request,
+                200,
+                include_bytes!("../web/manifest.webmanifest").to_vec(),
+                "application/manifest+json; charset=utf-8",
+            ),
+            (&Method::Get, "/sw.js") => reply_with_headers(
+                request,
+                200,
+                include_bytes!("../web/sw.js").to_vec(),
+                "text/javascript; charset=utf-8",
+                &[("Service-Worker-Allowed", "/")],
+            ),
+            (&Method::Get, "/admin/pwa.js") => reply(
+                request,
+                200,
+                include_bytes!("../web/pwa.js").to_vec(),
+                "text/javascript; charset=utf-8",
+            ),
+            (&Method::Get, "/admin/icon-192.png") => reply(
+                request,
+                200,
+                include_bytes!("../web/icon-192.png").to_vec(),
+                "image/png",
+            ),
+            (&Method::Get, "/admin/icon-512.png") => reply(
+                request,
+                200,
+                include_bytes!("../web/icon-512.png").to_vec(),
+                "image/png",
+            ),
+            (&Method::Get, "/admin/apple-touch-icon.png") => reply(
+                request,
+                200,
+                include_bytes!("../web/apple-touch-icon.png").to_vec(),
+                "image/png",
             ),
             (&Method::Get, "/admin/app.js") => reply(
                 request,
@@ -404,7 +456,11 @@ fn handle(
                                                 "LAN admin password updated by admin"
                                             },
                                         );
-                                        json(request, 200, admin_status(store, directory, gateway)?);
+                                        json(
+                                            request,
+                                            200,
+                                            admin_status(store, directory, gateway)?,
+                                        );
                                     }
                                     Err(err) => json(
                                         request,
@@ -538,12 +594,99 @@ fn admin_status(
         .is_some_and(|g| g.alive.load(std::sync::atomic::Ordering::SeqCst))
         .into();
     status["remote_access"] = serde_json::to_value(remote_access::status(directory))?;
+    if let Some(ip) = install::detect_lan_ipv4() {
+        status["lan_url"] = format!("https://{ip}:8789/").into();
+    }
+    if let Some(g) = gateway {
+        status["gateway_endpoint"] = g.endpoint.clone().into();
+    }
     Ok(status)
+}
+
+fn serve_household_loop(directory: &Path, address: SocketAddr, enable_gateway: bool) -> Result<()> {
+    if !address.ip().is_loopback() {
+        return Err(
+            "local admin listener only binds to loopback; LAN uses authenticated TLS on port 8789"
+                .into(),
+        );
+    }
+    let mut store = Store::open(directory)?;
+    let events = events::EventLog::default();
+    events.record(
+        "info",
+        "startup",
+        format!("Admin listener starting on {address}"),
+    );
+    let tls_bind = env::var("HOMEBERRY_HUB_TLS_BIND")
+        .or_else(|_| env::var("PRISM_HUB_TLS_BIND"))
+        .unwrap_or_else(|_| "0.0.0.0:8789".into());
+    let gateway = if enable_gateway {
+        match gateway::start(directory, &tls_bind, events.clone()) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                events.record(
+                    "error",
+                    "gateway",
+                    "Secure TLS listener unavailable at startup",
+                );
+                eprintln!("Secure listener unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let server = Server::http(address)?;
+    println!(
+        "{} v{} listening on http://{}/",
+        homeberry_hub::brand::HUB_NAME,
+        env!("CARGO_PKG_VERSION"),
+        server.server_addr()
+    );
+    if let Some(ip) = install::detect_lan_ipv4() {
+        println!("LAN HTTPS gateway & PWA: https://{ip}:8789/");
+    }
+    let port = server
+        .server_addr()
+        .to_ip()
+        .ok_or("missing listener address")?
+        .port();
+    for request in server.incoming_requests() {
+        // Never log URLs, headers, credentials, archive contents, or client errors.
+        if handle(
+            request,
+            &mut store,
+            directory,
+            port,
+            gateway.as_ref(),
+            &events,
+        )
+        .is_err()
+        {
+            events.record("error", "admin", "Admin request failed; no receipt issued");
+            eprintln!("Hub request failed; no receipt issued.");
+        }
+    }
+    Ok(())
 }
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
+        [] => {
+            let data_dir = install::default_data_dir()?;
+            serve_household_loop(&data_dir, "127.0.0.1:8787".parse()?, true)?;
+        }
+        [command] if command == "start" => {
+            let data_dir = install::default_data_dir()?;
+            serve_household_loop(&data_dir, "127.0.0.1:8787".parse()?, true)?;
+        }
+        [command] if command == "open" => {
+            install::run_open()?;
+        }
+        [command, rest @ ..] if command == "info" => {
+            install::run_info(rest)?;
+        }
         [command, rest @ ..] if command == "install" => {
             install::run_install(rest)?;
         }
@@ -566,33 +709,9 @@ fn run() -> Result<()> {
         }
         [command, directory, address] if command == "serve" || command == "serve-household" => {
             let address: SocketAddr = address.parse()?;
-            if !address.ip().is_loopback() { return Err("this development build only listens on loopback; LAN requires authenticated TLS pairing".into()); }
-            let mut store = Store::open(Path::new(directory))?;
-            let events = events::EventLog::default();
-            events.record("info", "startup", format!("Admin listener starting on {address}"));
-            let tls_bind = env::var("HOMEBERRY_HUB_TLS_BIND")
-                .or_else(|_| env::var("PRISM_HUB_TLS_BIND"))
-                .unwrap_or_else(|_| "0.0.0.0:8789".into());
-            let gateway = if command == "serve-household" { match gateway::start(Path::new(directory), &tls_bind, events.clone()) {
-                Ok(value) => Some(value),
-                Err(error) => {
-                    events.record("error", "gateway", "Secure TLS listener unavailable at startup");
-                    eprintln!("Secure listener unavailable: {error}");
-                    None
-                }
-            } } else { None };
-            let server = Server::http(address)?;
-            println!("{} listening on {} (local development; encrypted backups only)", homeberry_hub::brand::HUB_NAME, server.server_addr());
-            let port = server.server_addr().to_ip().ok_or("missing listener address")?.port();
-            for request in server.incoming_requests() {
-                // Never log URLs, headers, credentials, archive contents, or client errors.
-                if handle(request, &mut store, Path::new(directory), port, gateway.as_ref(), &events).is_err() {
-                    events.record("error", "admin", "Admin request failed; no receipt issued");
-                    eprintln!("Hub request failed; no receipt issued.");
-                }
-            }
+            serve_household_loop(Path::new(directory), address, command == "serve-household")?;
         }
-        _ => return Err("usage: homeberry-hub install [--system] [--prefix DIR] [--no-service] | uninstall [--system] | status [--system] | update [--check] [--force] [--url URL] | serve-household DATA_DIR 127.0.0.1:8787 | serve DATA_DIR 127.0.0.1:8787 | create-vault DATA_DIR CREDENTIAL_FILE | revoke-vault DATA_DIR VAULT_ID".into()),
+        _ => return Err("usage: homeberry-hub [start | open | info [--system] | install [--system] [--prefix DIR] [--no-service] [--open] | uninstall [--system] | status [--system] | update [--check] [--force] [--url URL] | serve-household DATA_DIR 127.0.0.1:8787 | serve DATA_DIR 127.0.0.1:8787 | create-vault DATA_DIR CREDENTIAL_FILE | revoke-vault DATA_DIR VAULT_ID]".into()),
     }
     Ok(())
 }

@@ -1,0 +1,32 @@
+{
+  "name": "Homeberry Hub",
+  "short_name": "Homeberry Hub",
+  "description": "Private, zero-knowledge household sync, encrypted backup, and presence dashboard.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#fcf8f3",
+  "theme_color": "#b81b56",
+  "categories": ["utilities", "productivity"],
+  "icons": [
+    {
+      "src": "/admin/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/admin/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/admin/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

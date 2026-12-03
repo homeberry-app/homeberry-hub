@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.5)"
+        description: "Release tag (e.g. v0.2.0)"
         required: true
 
 permissions:
@@ -16,33 +16,73 @@ permissions:
   packages: write
 
 jobs:
-  release-tarballs:
-    name: Build Prebuilt Hub Tarballs
+  release-unix:
+    name: Build Unix Native Packages (${{ matrix.target }})
     strategy:
       matrix:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            deb: true
+            dmg: false
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            deb: true
+            dmg: false
           - os: macos-15
             target: aarch64-apple-darwin
+            deb: false
+            dmg: true
+          - os: macos-15
+            target: x86_64-apple-darwin
+            deb: false
+            dmg: false
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      - name: Package Hub binary
+      - name: Package Hub tarball
         run: ./scripts/package-hub.sh "${{ matrix.target }}"
+      - name: Package Debian/Raspberry Pi .deb
+        if: matrix.deb
+        run: ./scripts/package-deb.sh "${{ matrix.target }}"
+      - name: Package macOS Menu Bar .dmg
+        if: matrix.dmg
+        run: ./scripts/package-macos-app.sh "${{ matrix.target }}"
       - uses: actions/upload-artifact@v4
         with:
           name: homeberry-hub-${{ matrix.target }}
-          path: target/hub-packages/homeberry-hub-${{ matrix.target }}.tar.gz
+          path: |
+            target/hub-packages/homeberry-hub-${{ matrix.target }}.tar.gz
+            target/hub-packages/*.deb
+            target/hub-packages/*.dmg
+
+  release-windows:
+    name: Build Windows Native Zip
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - name: Build and package Windows zip
+        shell: pwsh
+        run: |
+          cargo build --release --locked --target x86_64-pc-windows-msvc
+          New-Item -ItemType Directory -Force -Path target/hub-packages, stage | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/homeberry-hub.exe stage/homeberry-hub.exe
+          Copy-Item README.md, brand.json stage/
+          Compress-Archive -Path stage/* -DestinationPath target/hub-packages/homeberry-hub-x86_64-pc-windows-msvc.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homeberry-hub-x86_64-pc-windows-msvc
+          path: target/hub-packages/homeberry-hub-x86_64-pc-windows-msvc.zip
 
   docker:
     name: Build & Push Multi-Arch Docker Image
-    needs: release-tarballs
+    needs: release-unix
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -82,7 +122,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release & Manifest
-    needs: release-tarballs
+    needs: [release-unix, release-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -91,6 +131,10 @@ jobs:
           path: release-assets
           pattern: homeberry-hub-*
           merge-multiple: true
+      - name: Include universal installer scripts
+        run: |
+          cp scripts/install.sh release-assets/install.sh
+          cp scripts/install.ps1 release-assets/install.ps1
       - name: Generate manifest.json and SHA256SUMS.txt
         env:
           RELEASE_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
@@ -104,14 +148,23 @@ jobs:
           targets = {}
           checksum_lines = []
 
-          for path in sorted(assets_dir.glob("homeberry-hub-*.tar.gz")):
-              target = path.name.removeprefix("homeberry-hub-").removesuffix(".tar.gz")
+          for path in sorted(assets_dir.iterdir()):
+              if not path.is_file() or path.name in {"manifest.json", "SHA256SUMS.txt"}:
+                  continue
               digest = hashlib.sha256(path.read_bytes()).hexdigest()
               checksum_lines.append(f"{digest}  {path.name}")
-              targets[target] = {
-                  "url": f"https://github.com/homeberry-app/homeberry-hub/releases/download/{tag}/{path.name}",
-                  "sha256": digest,
-              }
+              if path.name.startswith("homeberry-hub-") and path.name.endswith(".tar.gz"):
+                  target = path.name.removeprefix("homeberry-hub-").removesuffix(".tar.gz")
+                  targets[target] = {
+                      "url": f"https://github.com/homeberry-app/homeberry-hub/releases/download/{tag}/{path.name}",
+                      "sha256": digest,
+                  }
+              elif path.name.startswith("homeberry-hub-") and path.name.endswith(".zip"):
+                  target = path.name.removeprefix("homeberry-hub-").removesuffix(".zip")
+                  targets[target] = {
+                      "url": f"https://github.com/homeberry-app/homeberry-hub/releases/download/{tag}/{path.name}",
+                      "sha256": digest,
+                  }
 
           manifest = {
               "version": version,

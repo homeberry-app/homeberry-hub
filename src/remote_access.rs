@@ -71,8 +71,8 @@ pub fn read_custom_direct_endpoint(directory: &Path) -> Result<Option<String>> {
         return Err("direct remote configuration too large".into());
     }
     let config: DirectRemoteFile = serde_json::from_slice(&bytes)?;
-    let valid = validate_direct_endpoint(&config.endpoint)
-        .ok_or("invalid direct remote HTTPS address")?;
+    let valid =
+        validate_direct_endpoint(&config.endpoint).ok_or("invalid direct remote HTTPS address")?;
     Ok(Some(valid))
 }
 
@@ -262,12 +262,30 @@ mod tests {
             validate_direct_endpoint("  https://vulcan.tailf2d472.ts.net:8443/  "),
             Some("https://vulcan.tailf2d472.ts.net:8443".to_string())
         );
-        assert_eq!(validate_direct_endpoint("http://vulcan.tailf2d472.ts.net:8443"), None);
-        assert_eq!(validate_direct_endpoint("https://vulcan.tailf2d472.ts.net"), None);
-        assert_eq!(validate_direct_endpoint("https://vulcan.tailf2d472.ts.net:8443/path"), None);
-        assert_eq!(validate_direct_endpoint("https://user@vulcan.tailf2d472.ts.net:8443"), None);
-        assert_eq!(validate_direct_endpoint("https://vulcan.tailf2d472.ts.net:8443?a=1"), None);
-        assert_eq!(validate_direct_endpoint("https://vulcan.tailf2d472.ts.net:8443#frag"), None);
+        assert_eq!(
+            validate_direct_endpoint("http://vulcan.tailf2d472.ts.net:8443"),
+            None
+        );
+        assert_eq!(
+            validate_direct_endpoint("https://vulcan.tailf2d472.ts.net"),
+            None
+        );
+        assert_eq!(
+            validate_direct_endpoint("https://vulcan.tailf2d472.ts.net:8443/path"),
+            None
+        );
+        assert_eq!(
+            validate_direct_endpoint("https://user@vulcan.tailf2d472.ts.net:8443"),
+            None
+        );
+        assert_eq!(
+            validate_direct_endpoint("https://vulcan.tailf2d472.ts.net:8443?a=1"),
+            None
+        );
+        assert_eq!(
+            validate_direct_endpoint("https://vulcan.tailf2d472.ts.net:8443#frag"),
+            None
+        );
     }
 
     #[test]
@@ -305,21 +323,17 @@ mod tests {
 
     #[test]
     fn persists_and_clears_custom_direct_endpoint() {
-        let dir = std::env::temp_dir().join(format!(
-            "homeberry-hub-remote-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("homeberry-hub-remote-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
         assert_eq!(super::read_custom_direct_endpoint(&dir).unwrap(), None);
         assert!(super::write_custom_direct_endpoint(&dir, Some("http://bad:8789")).is_err());
 
-        let saved = super::write_custom_direct_endpoint(
-            &dir,
-            Some("https://home.example.com:8789/"),
-        )
-        .unwrap();
+        let saved =
+            super::write_custom_direct_endpoint(&dir, Some("https://home.example.com:8789/"))
+                .unwrap();
         assert_eq!(saved.as_deref(), Some("https://home.example.com:8789"));
         assert_eq!(
             super::read_custom_direct_endpoint(&dir).unwrap().as_deref(),
@@ -332,7 +346,10 @@ mod tests {
             Some("https://home.example.com:8789")
         );
 
-        assert_eq!(super::write_custom_direct_endpoint(&dir, None).unwrap(), None);
+        assert_eq!(
+            super::write_custom_direct_endpoint(&dir, None).unwrap(),
+            None
+        );
         assert_eq!(super::read_custom_direct_endpoint(&dir).unwrap(), None);
         let _ = std::fs::remove_dir_all(&dir);
     }

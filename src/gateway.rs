@@ -203,7 +203,7 @@ fn admin_response(
     headers.insert(
         header::CONTENT_SECURITY_POLICY,
         header::HeaderValue::from_static(
-            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
         ),
     );
     headers.insert(
@@ -370,6 +370,83 @@ async fn handle_lan_admin(service: Service, request: Request) -> Response {
                         include_bytes!("../web/brand.js").to_vec()
                     },
                     "application/javascript",
+                    None,
+                );
+            }
+            "/manifest.webmanifest" => {
+                return admin_response(
+                    StatusCode::OK,
+                    if is_head {
+                        Vec::new()
+                    } else {
+                        include_bytes!("../web/manifest.webmanifest").to_vec()
+                    },
+                    "application/manifest+json; charset=utf-8",
+                    None,
+                );
+            }
+            "/sw.js" => {
+                let mut resp = admin_response(
+                    StatusCode::OK,
+                    if is_head {
+                        Vec::new()
+                    } else {
+                        include_bytes!("../web/sw.js").to_vec()
+                    },
+                    "text/javascript; charset=utf-8",
+                    None,
+                );
+                resp.headers_mut().insert(
+                    header::HeaderName::from_static("service-worker-allowed"),
+                    header::HeaderValue::from_static("/"),
+                );
+                return resp;
+            }
+            "/admin/pwa.js" => {
+                return admin_response(
+                    StatusCode::OK,
+                    if is_head {
+                        Vec::new()
+                    } else {
+                        include_bytes!("../web/pwa.js").to_vec()
+                    },
+                    "text/javascript; charset=utf-8",
+                    None,
+                );
+            }
+            "/admin/icon-192.png" => {
+                return admin_response(
+                    StatusCode::OK,
+                    if is_head {
+                        Vec::new()
+                    } else {
+                        include_bytes!("../web/icon-192.png").to_vec()
+                    },
+                    "image/png",
+                    None,
+                );
+            }
+            "/admin/icon-512.png" => {
+                return admin_response(
+                    StatusCode::OK,
+                    if is_head {
+                        Vec::new()
+                    } else {
+                        include_bytes!("../web/icon-512.png").to_vec()
+                    },
+                    "image/png",
+                    None,
+                );
+            }
+            "/admin/apple-touch-icon.png" => {
+                return admin_response(
+                    StatusCode::OK,
+                    if is_head {
+                        Vec::new()
+                    } else {
+                        include_bytes!("../web/apple-touch-icon.png").to_vec()
+                    },
+                    "image/png",
                     None,
                 );
             }
@@ -837,7 +914,12 @@ async fn handle(State(service): State<Service>, request: Request) -> Response {
         return error(StatusCode::SERVICE_UNAVAILABLE, "Hub is busy; retry later");
     };
     let path = request.uri().path().to_owned();
-    if path == "/" || path == "/favicon.ico" || path.starts_with("/admin/") {
+    if path == "/"
+        || path == "/favicon.ico"
+        || path == "/manifest.webmanifest"
+        || path == "/sw.js"
+        || path.starts_with("/admin/")
+    {
         return handle_lan_admin(service, request).await;
     }
     if request.headers().contains_key(header::ORIGIN)
@@ -1395,10 +1477,25 @@ pub fn start(directory: &Path, address: &str, events: crate::events::EventLog) -
                 // Advertise only addresses served by the IPv4 listener.
                 info.set_interfaces(vec![mdns_sd::IfKind::IPv4]);
                 daemon.register(info)?;
+                // Also advertise the LAN HTTPS PWA dashboard for Bonjour web browsers.
+                if let Ok(mut web_info) = mdns_sd::ServiceInfo::new(
+                    "_https._tcp.local.",
+                    &display_name,
+                    &format!("{}.", identity.hostname),
+                    "",
+                    port,
+                    &[("path", "/")][..],
+                ) {
+                    web_info = web_info.enable_addr_auto();
+                    web_info.set_interfaces(vec![mdns_sd::IfKind::IPv4]);
+                    let _ = daemon.register(web_info);
+                }
                 copy.events.record(
                     "info",
                     "mdns",
-                    format!("Advertised _prism-hub._tcp.local. on port {port}"),
+                    format!(
+                        "Advertised _prism-hub._tcp.local. and _https._tcp.local. on port {port}"
+                    ),
                 );
                 let app = Router::new().fallback(any(handle)).with_state(Service {
                     directory,
@@ -1596,5 +1693,59 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert!(body.contains("same-origin admin access required"));
+    }
+
+    #[tokio::test]
+    async fn pwa_assets_serve_over_lan_https_with_strict_headers() {
+        let (_dir, service) = test_service();
+        let manifest_req = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/manifest.webmanifest")
+            .header(header::HOST, "127.0.0.1:8789")
+            .body(Body::empty())
+            .unwrap();
+        let manifest_resp = handle(State(service.clone()), manifest_req).await;
+        assert_eq!(manifest_resp.status(), StatusCode::OK);
+        assert_eq!(
+            manifest_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "application/manifest+json; charset=utf-8"
+        );
+        let manifest_body = to_bytes(manifest_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&manifest_body).unwrap();
+        assert_eq!(parsed["display"], "standalone");
+
+        let sw_req = axum::http::Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/sw.js")
+            .header(header::HOST, "127.0.0.1:8789")
+            .body(Body::empty())
+            .unwrap();
+        let sw_resp = handle(State(service.clone()), sw_req).await;
+        assert_eq!(sw_resp.status(), StatusCode::OK);
+        assert_eq!(
+            sw_resp.headers().get("service-worker-allowed").unwrap(),
+            "/"
+        );
+
+        for icon in [
+            "/admin/icon-192.png",
+            "/admin/icon-512.png",
+            "/admin/apple-touch-icon.png",
+        ] {
+            let req = axum::http::Request::builder()
+                .method(axum::http::Method::GET)
+                .uri(icon)
+                .header(header::HOST, "127.0.0.1:8789")
+                .body(Body::empty())
+                .unwrap();
+            let resp = handle(State(service.clone()), req).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(
+                resp.headers().get(header::CONTENT_TYPE).unwrap(),
+                "image/png"
+            );
+        }
     }
 }
