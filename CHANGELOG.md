@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1] - 2026-12-03
+
+### Added
+- Embedded outbound `PRLY0001` TLS 1.3 relay connector (`src/relay_connector.rs`) directly inside `homeberry-hub` — no separate connector binary, VPN, or router port-forwarding required.
+- One-click **Enable Away-from-Home Access** flow in the Hub Dashboard (with zero-knowledge hash-only enrollment against the open-source [`homeberry-relay`](https://github.com/homeberry-app/homeberry-relay), plus a **Self-host your own relay** form for power users and collapsible **Advanced: Custom HTTPS / Tailscale Funnel** controls).
+- Optional macOS Developer ID signing + Apple Notarization/stapling and OTA mirror automation in `.github/workflows/release.yml`.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added
