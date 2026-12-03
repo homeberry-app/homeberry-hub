@@ -31,7 +31,7 @@ use tokio::{
 };
 use tokio_rustls::TlsConnector;
 
-pub const DEFAULT_RELAY_API_URL: &str = "https://relay-production-e3cf88b8.up.railway.app";
+pub const DEFAULT_RELAY_API_URL: &str = "https://relay.homeberry.app";
 
 const MAGIC: &[u8; 8] = b"PRLY0001";
 const ROLE_HUB: u8 = 1;
