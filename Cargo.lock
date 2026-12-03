@@ -674,6 +674,7 @@ dependencies = [
  "base64 0.22.1",
  "diesel",
  "getrandom 0.4.3",
+ "hmac",
  "homeberry-sync-core",
  "homeberry-sync-relay",
  "hyper-util",
@@ -681,7 +682,9 @@ dependencies = [
  "mdns-sd",
  "qrcode",
  "rcgen",
+ "ring",
  "rustls",
+ "rustls-webpki",
  "serde",
  "serde_json",
  "sha2",
@@ -689,6 +692,7 @@ dependencies = [
  "tiny_http",
  "tokio",
  "tokio-rustls",
+ "tower-service",
  "webpki-roots",
 ]
 

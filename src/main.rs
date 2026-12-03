@@ -1,3 +1,4 @@
+mod cloud;
 mod enrollment;
 mod events;
 mod gateway;
@@ -746,7 +747,13 @@ fn serve_household_loop(directory: &Path, address: SocketAddr, enable_gateway: b
 
 fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if args.is_empty() && env::var_os("HOMEBERRY_CLOUD_MODE").is_some() {
+        return cloud::run_serve_cloud();
+    }
     match args.as_slice() {
+        [command] if command == "serve-cloud" => {
+            cloud::run_serve_cloud()?;
+        }
         [] => {
             let data_dir = install::default_data_dir()?;
             serve_household_loop(&data_dir, "127.0.0.1:8787".parse()?, true)?;

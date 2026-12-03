@@ -155,10 +155,10 @@ fn identity(directory: &Path) -> Result<Identity> {
 }
 
 #[derive(Clone)]
-struct Service {
-    directory: PathBuf,
-    slots: Arc<Semaphore>,
-    gateway: Gateway,
+pub(crate) struct Service {
+    pub(crate) directory: PathBuf,
+    pub(crate) slots: Arc<Semaphore>,
+    pub(crate) gateway: Gateway,
 }
 fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(serde_json::json!({"error": message}))).into_response()
@@ -963,7 +963,15 @@ async fn handle_lan_admin(service: Service, request: Request) -> Response {
     }
 }
 
+pub(crate) async fn handle_cloud_device_request(service: Service, request: Request) -> Response {
+    handle_inner(service, request, false).await
+}
+
 async fn handle(State(service): State<Service>, request: Request) -> Response {
+    handle_inner(service, request, true).await
+}
+
+async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool) -> Response {
     let Ok(Ok(_permit)) = tokio::time::timeout(
         Duration::from_secs(3),
         service.slots.clone().acquire_owned(),
@@ -977,11 +985,12 @@ async fn handle(State(service): State<Service>, request: Request) -> Response {
         return error(StatusCode::SERVICE_UNAVAILABLE, "Hub is busy; retry later");
     };
     let path = request.uri().path().to_owned();
-    if path == "/"
-        || path == "/favicon.ico"
-        || path == "/manifest.webmanifest"
-        || path == "/sw.js"
-        || path.starts_with("/admin/")
+    if allow_lan_admin
+        && (path == "/"
+            || path == "/favicon.ico"
+            || path == "/manifest.webmanifest"
+            || path == "/sw.js"
+            || path.starts_with("/admin/"))
     {
         return handle_lan_admin(service, request).await;
     }
