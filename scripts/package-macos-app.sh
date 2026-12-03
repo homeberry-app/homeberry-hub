@@ -84,7 +84,13 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 EOF
 
 SIGN_ID="${CODESIGN_IDENTITY:--}"
-codesign --force --deep --sign "$SIGN_ID" "$APP_DIR"
+if [ "$SIGN_ID" = "-" ]; then
+    codesign --force --deep --sign - "$APP_DIR"
+else
+    codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP_DIR/Contents/MacOS/homeberry-hub"
+    codesign --force --options runtime --timestamp --sign "$SIGN_ID" "$APP_DIR/Contents/MacOS/HomeberryHubApp"
+    codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$APP_DIR"
+fi
 codesign --verify --deep --strict "$APP_DIR"
 
 DMG_STAGE="$STAGE/dmg"
@@ -100,6 +106,21 @@ hdiutil create \
     -ov \
     -format UDZO \
     "$DMG_OUT" >/dev/null
+
+if [ "$SIGN_ID" != "-" ]; then
+    codesign --force --timestamp --sign "$SIGN_ID" "$DMG_OUT"
+    if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
+        echo "Submitting ${DMG_OUT} to Apple Notarization service..."
+        xcrun notarytool submit "$DMG_OUT" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --wait
+        xcrun stapler staple "$DMG_OUT"
+        xcrun stapler validate "$DMG_OUT"
+        echo "Notarized and stapled: $DMG_OUT"
+    fi
+fi
 
 rm -rf "$OUT_DIR/Homeberry Hub.app"
 cp -R "$APP_DIR" "$OUT_DIR/Homeberry Hub.app"
