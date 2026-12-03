@@ -212,3 +212,44 @@ jobs:
               --title "Homeberry Hub ${RELEASE_TAG#hub-}" \
               --generate-notes
           fi
+      - name: Mirror OTA assets to homeberry-hub-releases (powers updates.homeberry.app)
+        if: ${{ secrets.HUB_RELEASES_TOKEN != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.HUB_RELEASES_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
+        run: |
+          MIRROR_TAG="hub-${RELEASE_TAG#hub-}"
+          mkdir -p mirror-assets
+          cp release-assets/homeberry-hub-*.tar.gz release-assets/homeberry-hub-*.zip mirror-assets/
+          python3 - "$MIRROR_TAG" <<'PY'
+          import hashlib, json, pathlib, sys
+          mirror_tag = sys.argv[1]
+          orig = json.loads(pathlib.Path("release-assets/manifest.json").read_text())
+          mirror_dir = pathlib.Path("mirror-assets")
+          targets = {}
+          sums = []
+          for target, info in sorted(orig["targets"].items()):
+              filename = info["url"].rsplit("/", 1)[-1]
+              digest = hashlib.sha256((mirror_dir / filename).read_bytes()).hexdigest()
+              targets[target] = {
+                  "url": f"https://updates.homeberry.app/hub/releases/{mirror_tag}/{filename}",
+                  "sha256": digest,
+              }
+              sums.append(f"{digest}  {filename}")
+          mirror_manifest = {
+              "version": orig["version"],
+              "tag": mirror_tag,
+              "published_at": orig["published_at"],
+              "notes": orig["notes"],
+              "targets": targets,
+          }
+          (mirror_dir / "manifest.json").write_text(json.dumps(mirror_manifest, indent=2) + "\n")
+          (mirror_dir / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n")
+          PY
+          if gh release view "$MIRROR_TAG" -R homeberry-app/homeberry-hub-releases >/dev/null 2>&1; then
+            gh release upload "$MIRROR_TAG" -R homeberry-app/homeberry-hub-releases mirror-assets/* --clobber
+          else
+            gh release create "$MIRROR_TAG" -R homeberry-app/homeberry-hub-releases mirror-assets/* \
+              --title "Homeberry Hub ${MIRROR_TAG#hub-}" \
+              --notes "Homeberry Hub ${MIRROR_TAG#hub-} prebuilt OTA binaries and SHA-256 manifest."
+          fi
