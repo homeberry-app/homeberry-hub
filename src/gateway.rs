@@ -537,6 +537,7 @@ async fn handle_lan_admin(service: Service, request: Request) -> Response {
             let mut s = store.admin_status()?;
             s["secure_listener"] = gateway.alive.load(Ordering::SeqCst).into();
             s["lan_session"] = true.into();
+            s["remote_access"] = serde_json::to_value(crate::remote_access::status(&directory))?;
             Ok(s)
         };
         match (method.as_str(), path.as_str()) {
@@ -718,6 +719,42 @@ async fn handle_lan_admin(service: Service, request: Request) -> Response {
                     ))
                 } else {
                     Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
+                }
+            }
+            ("POST", "/admin/remote-access") => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct RemoteAccessPayload {
+                    endpoint: Option<String>,
+                }
+                let Ok(payload) = serde_json::from_slice::<RemoteAccessPayload>(&body) else {
+                    return Ok(admin_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": "invalid remote access payload"}),
+                        None,
+                    ));
+                };
+                match crate::remote_access::write_custom_direct_endpoint(
+                    &directory,
+                    payload.endpoint.as_deref(),
+                ) {
+                    Ok(saved) => {
+                        gateway.events.record(
+                            "info",
+                            "admin",
+                            if saved.is_some() {
+                                "Custom remote access address updated"
+                            } else {
+                                "Remote access reset to automatic detection"
+                            },
+                        );
+                        Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
+                    }
+                    Err(err) => Ok(admin_json(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({"error": err.to_string()}),
+                        None,
+                    )),
                 }
             }
             ("POST", "/admin/password") => {
@@ -1095,7 +1132,7 @@ async fn handle(State(service): State<Service>, request: Request) -> Response {
             return Ok(error(StatusCode::UNAUTHORIZED, "device access revoked"));
         }
         if remote_access {
-            let direct_endpoint = crate::remote_access::detect_direct_endpoint();
+            let direct_endpoint = crate::remote_access::resolve_direct_endpoint(&directory);
             let configuration = match crate::remote_access::read(&directory) {
                 Ok(value) => value,
                 Err(_) if direct_endpoint.is_some() => None,

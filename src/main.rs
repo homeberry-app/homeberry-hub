@@ -31,6 +31,7 @@ fn json(request: Request, status: u16, body: serde_json::Value) {
 fn handle(
     mut request: Request,
     store: &mut Store,
+    directory: &Path,
     port: u16,
     gateway: Option<&gateway::Gateway>,
     events: &events::EventLog,
@@ -145,7 +146,7 @@ fn handle(
                 }
                 match (request.method(), request.url()) {
                     (&Method::Get, "/admin/status") => {
-                        json(request, 200, admin_status(store, gateway)?)
+                        json(request, 200, admin_status(store, directory, gateway)?)
                     }
                     (&Method::Get, "/admin/logs") => {
                         json(request, 200, serde_json::json!({"events": events.recent()}))
@@ -231,16 +232,16 @@ fn handle(
                             *g.enrollments.lock().unwrap() = enrollment::Enrollments::default();
                         }
                         events.record("warn", "admin", "Local connections disabled by admin");
-                        json(request, 200, admin_status(store, gateway)?);
+                        json(request, 200, admin_status(store, directory, gateway)?);
                     }
                     (&Method::Post, path) if path.starts_with("/admin/revoke/") => {
                         store.revoke(&path[14..])?;
                         events.record("warn", "admin", "Device access revoked by admin");
-                        json(request, 200, admin_status(store, gateway)?);
+                        json(request, 200, admin_status(store, directory, gateway)?);
                     }
                     (&Method::Post, path) if path.starts_with("/admin/theme/") => {
                         store.set_theme_device(&path[13..])?;
-                        json(request, 200, admin_status(store, gateway)?);
+                        json(request, 200, admin_status(store, directory, gateway)?);
                     }
                     (&Method::Post, path)
                         if path.starts_with("/admin/devices/") && path.ends_with("/rename") =>
@@ -273,7 +274,7 @@ fn handle(
                         match name {
                             Some(n) if store.rename_device(&id, n).is_ok() => {
                                 events.record("info", "admin", "Device renamed by admin");
-                                json(request, 200, admin_status(store, gateway)?);
+                                json(request, 200, admin_status(store, directory, gateway)?);
                             }
                             _ => json(
                                 request,
@@ -311,7 +312,57 @@ fn handle(
                                 serde_json::json!({"error":"Use a Hub name between 1 and 60 characters."}),
                             );
                         } else {
-                            json(request, 200, admin_status(store, gateway)?);
+                            json(request, 200, admin_status(store, directory, gateway)?);
+                        }
+                    }
+                    (&Method::Post, "/admin/remote-access") => {
+                        if !request.headers().iter().any(|h| {
+                            h.field.equiv("Content-Type") && h.value.as_str() == "application/json"
+                        }) || !request.body_length().is_some_and(|n| n <= 2048)
+                        {
+                            json(
+                                request,
+                                400,
+                                serde_json::json!({"error":"bounded JSON payload required"}),
+                            );
+                            return Ok(());
+                        }
+                        use std::io::Read;
+                        let mut bytes = Vec::new();
+                        request.as_reader().take(2049).read_to_end(&mut bytes)?;
+                        #[derive(serde::Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct RemoteAccessPayload {
+                            endpoint: Option<String>,
+                        }
+                        match serde_json::from_slice::<RemoteAccessPayload>(&bytes) {
+                            Ok(payload) => match remote_access::write_custom_direct_endpoint(
+                                directory,
+                                payload.endpoint.as_deref(),
+                            ) {
+                                Ok(saved) => {
+                                    events.record(
+                                        "info",
+                                        "admin",
+                                        if saved.is_some() {
+                                            "Custom remote access address updated"
+                                        } else {
+                                            "Remote access reset to automatic detection"
+                                        },
+                                    );
+                                    json(request, 200, admin_status(store, directory, gateway)?);
+                                }
+                                Err(err) => json(
+                                    request,
+                                    400,
+                                    serde_json::json!({"error": err.to_string()}),
+                                ),
+                            },
+                            Err(_) => json(
+                                request,
+                                400,
+                                serde_json::json!({"error":"invalid remote access payload"}),
+                            ),
                         }
                     }
                     (&Method::Post, "/admin/password") => {
@@ -353,7 +404,7 @@ fn handle(
                                                 "LAN admin password updated by admin"
                                             },
                                         );
-                                        json(request, 200, admin_status(store, gateway)?);
+                                        json(request, 200, admin_status(store, directory, gateway)?);
                                     }
                                     Err(err) => json(
                                         request,
@@ -479,12 +530,14 @@ fn handle(
 
 fn admin_status(
     store: &mut Store,
+    directory: &Path,
     gateway: Option<&gateway::Gateway>,
 ) -> Result<serde_json::Value> {
     let mut status = store.admin_status()?;
     status["secure_listener"] = gateway
         .is_some_and(|g| g.alive.load(std::sync::atomic::Ordering::SeqCst))
         .into();
+    status["remote_access"] = serde_json::to_value(remote_access::status(directory))?;
     Ok(status)
 }
 
@@ -533,7 +586,7 @@ fn run() -> Result<()> {
             let port = server.server_addr().to_ip().ok_or("missing listener address")?.port();
             for request in server.incoming_requests() {
                 // Never log URLs, headers, credentials, archive contents, or client errors.
-                if handle(request, &mut store, port, gateway.as_ref(), &events).is_err() {
+                if handle(request, &mut store, Path::new(directory), port, gateway.as_ref(), &events).is_err() {
                     events.record("error", "admin", "Admin request failed; no receipt issued");
                     eprintln!("Hub request failed; no receipt issued.");
                 }

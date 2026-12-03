@@ -1,7 +1,7 @@
 //! Device-authenticated distribution of an operator-provisioned relay route.
 use homeberry_hub::Result;
 use serde::{Deserialize, Serialize};
-use std::{fs, io::Read, path::Path, process::Command};
+use std::{fs, io::Read, io::Write, path::Path, process::Command};
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -11,6 +11,22 @@ pub struct Configuration {
     token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trusted_certificate: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct DirectRemoteFile {
+    endpoint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemoteAccessStatus {
+    pub effective_endpoint: Option<String>,
+    pub source: &'static str,
+    pub custom_endpoint: Option<String>,
+    pub detected_endpoint: Option<String>,
+    pub detected_source: Option<&'static str>,
+    pub lan_port: u16,
 }
 
 /// Validates a direct HTTPS remote endpoint (explicit port, no credentials/path/query/fragment).
@@ -31,18 +47,125 @@ pub fn validate_direct_endpoint(raw: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
+/// Reads an admin-configured direct remote endpoint from `<directory>/direct-remote.json`.
+pub fn read_custom_direct_endpoint(directory: &Path) -> Result<Option<String>> {
+    let path = directory.join("direct-remote.json");
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(value) => value,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !metadata.is_file() || metadata.len() > 4096 {
+        return Err("invalid direct remote configuration".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return Err("direct remote configuration must be private".into());
+        }
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err("direct remote configuration too large".into());
+    }
+    let config: DirectRemoteFile = serde_json::from_slice(&bytes)?;
+    let valid = validate_direct_endpoint(&config.endpoint)
+        .ok_or("invalid direct remote HTTPS address")?;
+    Ok(Some(valid))
+}
+
+/// Persists or clears `<directory>/direct-remote.json` (private `0600`, atomic rename).
+pub fn write_custom_direct_endpoint(
+    directory: &Path,
+    endpoint: Option<&str>,
+) -> Result<Option<String>> {
+    let path = directory.join("direct-remote.json");
+    let trimmed = endpoint.map(str::trim).filter(|s| !s.is_empty());
+    let Some(raw) = trimmed else {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        return Ok(None);
+    };
+    let valid = validate_direct_endpoint(raw).ok_or(
+        "Use an HTTPS address with an explicit port and no path, such as https://hub.example.com:8789.",
+    )?;
+    let payload = serde_json::to_vec(&DirectRemoteFile {
+        endpoint: valid.clone(),
+    })?;
+    let temp = directory.join("direct-remote.json.tmp");
+    let mut file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open(&temp)?
+        }
+        #[cfg(not(unix))]
+        {
+            fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .open(&temp)?
+        }
+    };
+    file.write_all(&payload)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temp, &path)?;
+    Ok(Some(valid))
+}
+
 /// Automatically detects a direct remote HTTPS endpoint for this Hub:
 /// 1. Explicit `HOMEBERRY_HUB_REMOTE_URL` / `PRISM_HUB_REMOTE_URL` environment variable.
 /// 2. Active Tailscale Funnel TCP passthrough (`tailscale funnel status --json`) forwarding to this Hub.
-pub fn detect_direct_endpoint() -> Option<String> {
+fn detect_automatic_endpoint() -> (Option<String>, Option<&'static str>) {
     for var in ["HOMEBERRY_HUB_REMOTE_URL", "PRISM_HUB_REMOTE_URL"] {
         if let Ok(value) = std::env::var(var)
             && let Some(valid) = validate_direct_endpoint(&value)
         {
-            return Some(valid);
+            return (Some(valid), Some("env"));
         }
     }
-    detect_tailscale_funnel_endpoint()
+    if let Some(funnel) = detect_tailscale_funnel_endpoint() {
+        return (Some(funnel), Some("tailscale_funnel"));
+    }
+    (None, None)
+}
+
+/// Computes the full remote access status for the admin dashboard and device distribution.
+pub fn status(directory: &Path) -> RemoteAccessStatus {
+    let custom_endpoint = read_custom_direct_endpoint(directory).ok().flatten();
+    let (detected_endpoint, detected_source) = detect_automatic_endpoint();
+    let (effective_endpoint, source) = if let Some(custom) = custom_endpoint.clone() {
+        (Some(custom), "custom")
+    } else if let (Some(detected), Some(src)) = (detected_endpoint.clone(), detected_source) {
+        (Some(detected), src)
+    } else {
+        (None, "none")
+    };
+    RemoteAccessStatus {
+        effective_endpoint,
+        source,
+        custom_endpoint,
+        detected_endpoint,
+        detected_source,
+        lan_port: 8789,
+    }
+}
+
+/// Resolves the effective direct remote endpoint advertised to paired devices on `/v1/remote-access`.
+pub fn resolve_direct_endpoint(directory: &Path) -> Option<String> {
+    status(directory).effective_endpoint
 }
 
 fn detect_tailscale_funnel_endpoint() -> Option<String> {
@@ -178,5 +301,39 @@ mod tests {
             "AllowFunnel": { "vulcan.tailf2d472.ts.net:8443": true }
         }"#;
         assert_eq!(parse_tailscale_funnel_json(wrong_target), None);
+    }
+
+    #[test]
+    fn persists_and_clears_custom_direct_endpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "homeberry-hub-remote-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert_eq!(super::read_custom_direct_endpoint(&dir).unwrap(), None);
+        assert!(super::write_custom_direct_endpoint(&dir, Some("http://bad:8789")).is_err());
+
+        let saved = super::write_custom_direct_endpoint(
+            &dir,
+            Some("https://home.example.com:8789/"),
+        )
+        .unwrap();
+        assert_eq!(saved.as_deref(), Some("https://home.example.com:8789"));
+        assert_eq!(
+            super::read_custom_direct_endpoint(&dir).unwrap().as_deref(),
+            Some("https://home.example.com:8789")
+        );
+        let st = super::status(&dir);
+        assert_eq!(st.source, "custom");
+        assert_eq!(
+            st.effective_endpoint.as_deref(),
+            Some("https://home.example.com:8789")
+        );
+
+        assert_eq!(super::write_custom_direct_endpoint(&dir, None).unwrap(), None);
+        assert_eq!(super::read_custom_direct_endpoint(&dir).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
