@@ -213,7 +213,7 @@ jobs:
               --generate-notes
           fi
       - name: Mirror OTA assets to homeberry-hub-releases (powers updates.homeberry.app)
-        if: ${{ secrets.HUB_RELEASES_TOKEN != '' }}
+        if: env.GH_TOKEN != ''
         env:
           GH_TOKEN: ${{ secrets.HUB_RELEASES_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag != '' && inputs.tag || github.ref_name }}
