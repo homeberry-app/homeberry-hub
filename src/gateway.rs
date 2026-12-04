@@ -1,7 +1,10 @@
 use axum::{
     Router,
     body::{Body, to_bytes},
-    extract::{Request, State},
+    extract::{
+        FromRequest, Request, State,
+        ws::{Message, WebSocket, WebSocketUpgrade},
+    },
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::any,
@@ -12,7 +15,7 @@ use homeberry_hub::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     io::Write,
     net::TcpListener,
@@ -23,7 +26,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast};
 
 #[derive(Serialize, Deserialize)]
 struct Identity {
@@ -35,23 +38,38 @@ struct Identity {
 
 pub use homeberry_sync_relay::presence::PresenceHub;
 
+const MAX_WS_CLIENTS: usize = 64;
+const MAX_WS_CHANNELS: usize = 64;
+const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug)]
+enum RelayEventKind {
+    ChannelUpdated { generation: u64 },
+    Published { sender_id: u64, payload: String },
+}
+
 #[derive(Clone, Debug)]
 struct RelayNotice {
     vault: String,
     channel: String,
+    kind: RelayEventKind,
 }
 
 pub struct RelayEventBus {
     generation: AtomicU64,
+    next_client_id: AtomicU64,
+    ws_slots: Arc<Semaphore>,
     recent: Mutex<HashMap<(String, String), u64>>,
     tx: broadcast::Sender<RelayNotice>,
 }
 
 impl Default for RelayEventBus {
     fn default() -> Self {
-        let (tx, _) = broadcast::channel(256);
+        let (tx, _) = broadcast::channel(512);
         Self {
             generation: AtomicU64::new(0),
+            next_client_id: AtomicU64::new(1),
+            ws_slots: Arc::new(Semaphore::new(MAX_WS_CLIENTS)),
             recent: Mutex::new(HashMap::new()),
             tx,
         }
@@ -63,21 +81,39 @@ impl RelayEventBus {
         self.generation.load(Ordering::SeqCst)
     }
 
+    fn alloc_client_id(&self) -> u64 {
+        self.next_client_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn try_acquire_ws_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.ws_slots.clone().try_acquire_owned().ok()
+    }
+
     fn subscribe(&self) -> broadcast::Receiver<RelayNotice> {
         self.tx.subscribe()
     }
 
     fn notify(&self, vault: &str, channel: &str) {
+        let normalized = channel.to_ascii_lowercase();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut map) = self.recent.lock() {
             if map.len() >= 1024 {
                 map.clear();
             }
-            map.insert((vault.to_owned(), channel.to_owned()), generation);
+            map.insert((vault.to_owned(), normalized.clone()), generation);
         }
         let _ = self.tx.send(RelayNotice {
             vault: vault.to_owned(),
+            channel: normalized,
+            kind: RelayEventKind::ChannelUpdated { generation },
+        });
+    }
+
+    fn publish(&self, vault: &str, channel: &str, sender_id: u64, payload: String) {
+        let _ = self.tx.send(RelayNotice {
+            vault: vault.to_owned(),
             channel: channel.to_owned(),
+            kind: RelayEventKind::Published { sender_id, payload },
         });
     }
 
@@ -88,11 +124,247 @@ impl RelayEventBus {
         channels
             .iter()
             .filter(|ch| {
-                map.get(&(vault.to_owned(), (*ch).clone()))
+                map.get(&(vault.to_owned(), ch.to_ascii_lowercase()))
                     .is_some_and(|g| *g > since)
             })
             .cloned()
             .collect()
+    }
+}
+
+fn valid_hex_channel(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn handle_stream_upgrade(service: Service, request: Request) -> Response {
+    if request.headers().contains_key(header::ORIGIN)
+        || request.headers().contains_key("sec-fetch-site")
+    {
+        service
+            .gateway
+            .events
+            .record("warn", "stream", "Rejected browser-origin WebSocket request");
+        return error(StatusCode::FORBIDDEN, "native clients only");
+    }
+    let authorization = request.headers().get_all(header::AUTHORIZATION);
+    if authorization.iter().count() > 1 {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    let token = authorization
+        .iter()
+        .next()
+        .and_then(|h| h.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let directory = service.directory.clone();
+    let authorized = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+        let mut store = Store::open(&directory)?;
+        if !store.network_enabled()? {
+            return Err("local connections are disabled".into());
+        }
+        let Some(vault) = store.authorize(token.as_deref().unwrap_or(""))? else {
+            return Ok(None);
+        };
+        if !store.vault_active(&vault)? {
+            return Ok(None);
+        }
+        Ok(Some(vault))
+    })
+    .await;
+    let vault_id = match authorized {
+        Ok(Ok(Some(v))) => v,
+        Ok(Ok(None)) | Ok(Err(_)) => {
+            service
+                .gateway
+                .events
+                .record("warn", "auth", "GET stream -> 401 (unauthorized)");
+            return error(StatusCode::UNAUTHORIZED, "Hub access unavailable");
+        }
+        Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "Hub is busy; retry later"),
+    };
+    let Some(ws_permit) = service.gateway.relay_bus.try_acquire_ws_slot() else {
+        service
+            .gateway
+            .events
+            .record("warn", "stream", "WebSocket connection limit reached");
+        return error(StatusCode::SERVICE_UNAVAILABLE, "Hub stream busy; retry later");
+    };
+    let ws = match WebSocketUpgrade::from_request(request, &()).await {
+        Ok(upgrade) => upgrade,
+        Err(_) => return error(StatusCode::BAD_REQUEST, "expected WebSocket upgrade"),
+    };
+    service
+        .gateway
+        .events
+        .record("info", "stream", "GET stream -> 101");
+    ws.max_message_size(96 * 1024)
+        .on_upgrade(move |socket| handle_stream_socket(socket, service, vault_id, ws_permit))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum StreamClientFrame {
+    Subscribe {
+        channels: Vec<String>,
+        #[serde(default)]
+        since: Option<u64>,
+    },
+    Publish {
+        channel: String,
+        capability: String,
+        payload: String,
+    },
+    Ping,
+}
+
+async fn handle_stream_socket(
+    mut socket: WebSocket,
+    service: Service,
+    vault_id: String,
+    _ws_permit: OwnedSemaphorePermit,
+) {
+    let bus = service.gateway.relay_bus.clone();
+    let client_id = bus.alloc_client_id();
+    let mut rx = bus.subscribe();
+    let mut subscribed: HashSet<String> = HashSet::new();
+    let mut keepalive = tokio::time::interval(Duration::from_secs(25));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // First tick fires immediately; consume it so pings start at +25s.
+    keepalive.tick().await;
+    let mut auth_check_ticks: u32 = 0;
+
+    loop {
+        tokio::select! {
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(frame) = serde_json::from_str::<StreamClientFrame>(&text) else {
+                            continue;
+                        };
+                        match frame {
+                            StreamClientFrame::Subscribe { channels, since } => {
+                                if channels.len() > MAX_WS_CHANNELS
+                                    || !channels.iter().all(|c| valid_hex_channel(c))
+                                {
+                                    let _ = socket.send(Message::Text(
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "message": "invalid channel list"
+                                        }).to_string().into()
+                                    )).await;
+                                    continue;
+                                }
+                                subscribed = channels.iter().map(|c| c.to_ascii_lowercase()).collect();
+                                let normalized: Vec<String> = subscribed.iter().cloned().collect();
+                                let changed = since
+                                    .map(|s| bus.changed_since(&vault_id, &normalized, s))
+                                    .unwrap_or_default();
+                                let reply = serde_json::json!({
+                                    "type": "subscribed",
+                                    "generation": bus.current_generation(),
+                                    "changed": changed,
+                                });
+                                if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            StreamClientFrame::Publish { channel, capability, payload } => {
+                                let normalized = channel.to_ascii_lowercase();
+                                if !valid_hex_channel(&normalized)
+                                    || payload.is_empty()
+                                    || payload.len() > MAX_WS_PAYLOAD_BYTES
+                                    || !digest(capability.as_bytes()).eq_ignore_ascii_case(&normalized)
+                                {
+                                    let _ = socket.send(Message::Text(
+                                        serde_json::json!({
+                                            "type": "error",
+                                            "message": "invalid publish frame"
+                                        }).to_string().into()
+                                    )).await;
+                                    continue;
+                                }
+                                bus.publish(&vault_id, &normalized, client_id, payload);
+                            }
+                            StreamClientFrame::Ping => {
+                                if socket.send(Message::Text(r#"{"type":"pong"}"#.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        if socket.send(Message::Pong(data)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Binary(_))) => {}
+                }
+            }
+            event = rx.recv() => {
+                match event {
+                    Ok(notice) => {
+                        if notice.vault != vault_id || !subscribed.contains(&notice.channel) {
+                            continue;
+                        }
+                        let msg = match notice.kind {
+                            RelayEventKind::ChannelUpdated { generation } => serde_json::json!({
+                                "type": "channel_updated",
+                                "channel": notice.channel,
+                                "generation": generation,
+                            }),
+                            RelayEventKind::Published { sender_id, payload } => {
+                                if sender_id == client_id {
+                                    continue;
+                                }
+                                serde_json::json!({
+                                    "type": "event",
+                                    "channel": notice.channel,
+                                    "payload": payload,
+                                })
+                            }
+                        };
+                        if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        let msg = serde_json::json!({
+                            "type": "resync",
+                            "generation": bus.current_generation(),
+                        });
+                        if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            _ = keepalive.tick() => {
+                auth_check_ticks = auth_check_ticks.wrapping_add(1);
+                if auth_check_ticks.is_multiple_of(2) {
+                    let directory = service.directory.clone();
+                    let vault = vault_id.clone();
+                    let still_active = tokio::task::spawn_blocking(move || -> bool {
+                        let Ok(mut store) = Store::open(&directory) else {
+                            return false;
+                        };
+                        store.network_enabled().unwrap_or(false)
+                            && store.vault_active(&vault).unwrap_or(false)
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !still_active {
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
+                    }
+                }
+                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                    break;
+                }
+            }
+        }
     }
 }
 
@@ -972,6 +1244,9 @@ async fn handle(State(service): State<Service>, request: Request) -> Response {
 }
 
 async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool) -> Response {
+    if request.method() == axum::http::Method::GET && request.uri().path() == "/v1/stream" {
+        return handle_stream_upgrade(service, request).await;
+    }
     let Ok(Ok(_permit)) = tokio::time::timeout(
         Duration::from_secs(3),
         service.slots.clone().acquire_owned(),
@@ -1245,7 +1520,10 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Ok(notice)) => {
-                    if notice.vault == vault_id && input.channels.contains(&notice.channel) {
+                    if notice.vault == vault_id
+                        && matches!(notice.kind, RelayEventKind::ChannelUpdated { .. })
+                        && input.channels.contains(&notice.channel)
+                    {
                         matched.push(notice.channel);
                         break;
                     }
@@ -1822,5 +2100,158 @@ mod tests {
                 "image/png"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn websocket_stream_authenticates_fans_out_events_and_pushes_mailbox_updates() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{
+            Message as WsMsg, client::IntoClientRequest, http::HeaderValue,
+        };
+
+        let (dir, service) = test_service();
+        let mut store = Store::open(dir.path()).unwrap();
+        let (secret, _expires) = store.create_pairing().unwrap();
+        let token = random_secret().unwrap();
+        let vault_id = store
+            .pair(PairRequest {
+                invitation: secret,
+                token: token.clone(),
+                name: "Mac".into(),
+            })
+            .unwrap();
+        drop(store);
+
+        let app = Router::new()
+            .fallback(any(handle))
+            .with_state(service.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("ws://{addr}/v1/stream");
+
+        // 1. Missing Bearer token -> 401
+        let unauth_req = url.as_str().into_client_request().unwrap();
+        let unauth_err = tokio_tungstenite::connect_async(unauth_req)
+            .await
+            .unwrap_err();
+        assert!(unauth_err.to_string().contains("401"));
+
+        // 2. Browser Origin header -> 403
+        let mut browser_req = url.as_str().into_client_request().unwrap();
+        browser_req.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        browser_req
+            .headers_mut()
+            .insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        let browser_err = tokio_tungstenite::connect_async(browser_req)
+            .await
+            .unwrap_err();
+        assert!(browser_err.to_string().contains("403"));
+
+        // 3. Connect two authorized devices (Mac and iPhone)
+        let connect = |auth: &str| {
+            let mut req = url.as_str().into_client_request().unwrap();
+            req.headers_mut().insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {auth}")).unwrap(),
+            );
+            tokio_tungstenite::connect_async(req)
+        };
+        let (mut mac_ws, _) = connect(&token).await.unwrap();
+        let (mut phone_ws, _) = connect(&token).await.unwrap();
+
+        let cap = "a".repeat(64);
+        let channel = digest(cap.as_bytes());
+
+        let sub = serde_json::json!({
+            "type": "subscribe",
+            "channels": [channel],
+        })
+        .to_string();
+        mac_ws.send(WsMsg::Text(sub.clone().into())).await.unwrap();
+        phone_ws.send(WsMsg::Text(sub.into())).await.unwrap();
+
+        let mac_sub: serde_json::Value =
+            serde_json::from_str(mac_ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(mac_sub["type"], "subscribed");
+        let phone_sub: serde_json::Value =
+            serde_json::from_str(phone_ws.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        assert_eq!(phone_sub["type"], "subscribed");
+
+        // 4. Invalid capability is rejected with error and never broadcast
+        let bad_pub = serde_json::json!({
+            "type": "publish",
+            "channel": channel,
+            "capability": "b".repeat(64),
+            "payload": "ZmFrZQ==",
+        })
+        .to_string();
+        mac_ws.send(WsMsg::Text(bad_pub.into())).await.unwrap();
+        let err_reply: serde_json::Value =
+            serde_json::from_str(mac_ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(err_reply["type"], "error");
+
+        // 5. Valid publish fans out immediately to phone (and does not echo to sender)
+        let good_pub = serde_json::json!({
+            "type": "publish",
+            "channel": channel,
+            "capability": cap,
+            "payload": "dGhlbWUtY2lwaGVydGV4dA==",
+        })
+        .to_string();
+        mac_ws.send(WsMsg::Text(good_pub.into())).await.unwrap();
+        let phone_ev: serde_json::Value = serde_json::from_str(
+            tokio::time::timeout(Duration::from_secs(2), phone_ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(phone_ev["type"], "event");
+        assert_eq!(phone_ev["channel"], channel);
+        assert_eq!(phone_ev["payload"], "dGhlbWUtY2lwaGVydGV4dA==");
+
+        // 6. Durable mailbox PUT notify pushes channel_updated to subscribed clients
+        service.gateway.relay_bus.notify(&vault_id, &channel);
+        let mac_upd: serde_json::Value = serde_json::from_str(
+            tokio::time::timeout(Duration::from_secs(2), mac_ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .to_text()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mac_upd["type"], "channel_updated");
+        assert_eq!(mac_upd["channel"], channel);
+        assert!(mac_upd["generation"].as_u64().unwrap() >= 1);
+
+        // 7. Reconnecting client with since=0 immediately gets changed catch-up
+        let (mut ipad_ws, _) = connect(&token).await.unwrap();
+        let catchup_sub = serde_json::json!({
+            "type": "subscribe",
+            "channels": [channel],
+            "since": 0,
+        })
+        .to_string();
+        ipad_ws.send(WsMsg::Text(catchup_sub.into())).await.unwrap();
+        let ipad_reply: serde_json::Value =
+            serde_json::from_str(ipad_ws.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        assert_eq!(ipad_reply["type"], "subscribed");
+        assert_eq!(ipad_reply["changed"][0], channel);
+
+        server.abort();
     }
 }

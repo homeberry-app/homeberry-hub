@@ -81,6 +81,8 @@ pub fn route_category(path: &str) -> &'static str {
         "backups"
     } else if path.starts_with("/v1/relay/") {
         "relay"
+    } else if path == "/v1/stream" {
+        "stream"
     } else if path == "/v1/appearance" {
         "appearance"
     } else if path == "/v1/remote-access" {
