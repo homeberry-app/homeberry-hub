@@ -582,10 +582,17 @@ async fn handle_lan_admin(service: Service, request: Request) -> Response {
         );
     }
 
-    // Static assets (served before auth so the sign-in screen can render cleanly).
+    // Static assets & mode discovery (served before auth so the sign-in screen can render cleanly).
     if matches!(method, axum::http::Method::GET | axum::http::Method::HEAD) {
         let is_head = method == axum::http::Method::HEAD;
         match path.as_str() {
+            "/api/mode" => {
+                return admin_json(
+                    StatusCode::OK,
+                    serde_json::json!({"mode": "local"}),
+                    None,
+                );
+            }
             "/" => {
                 return admin_response(
                     StatusCode::OK,
@@ -1262,6 +1269,7 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
     let path = request.uri().path().to_owned();
     if allow_lan_admin
         && (path == "/"
+            || path == "/api/mode"
             || path == "/favicon.ico"
             || path == "/manifest.webmanifest"
             || path == "/sw.js"

@@ -455,6 +455,42 @@ impl Store {
         }
         Ok(bytes)
     }
+
+    /// Returns all encrypted backup envelopes across non-revoked vaults for zero-knowledge
+    /// vault export (`tar.gz` migration bundle). Blobs remain end-to-end encrypted ciphertext.
+    pub fn export_all_snapshots(&mut self) -> Result<Vec<ExportedSnapshot>> {
+        let rows: Vec<(String, String, String, Vec<u8>)> = schema::snapshots::table
+            .inner_join(schema::vaults::table)
+            .filter(schema::vaults::revoked.eq(0))
+            .order((
+                schema::snapshots::vault.asc(),
+                schema::snapshots::stored_at.desc(),
+                schema::snapshots::id.asc(),
+            ))
+            .select((
+                schema::snapshots::vault,
+                schema::snapshots::id,
+                schema::snapshots::stored_at,
+                schema::snapshots::body,
+            ))
+            .load(&mut self.db)?;
+        Ok(rows
+            .into_iter()
+            .map(|(vault, id, stored_at, body)| ExportedSnapshot {
+                vault,
+                id,
+                stored_at,
+                body,
+            })
+            .collect())
+    }
+}
+
+pub struct ExportedSnapshot {
+    pub vault: String,
+    pub id: String,
+    pub stored_at: String,
+    pub body: Vec<u8>,
 }
 
 /// Input is newest first. Count and byte limits apply independently per vault.

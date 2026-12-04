@@ -1,4 +1,6 @@
 mod cloud;
+mod cloud_control;
+mod cloud_oauth;
 mod enrollment;
 mod events;
 mod gateway;
@@ -71,6 +73,7 @@ fn handle(
     }
     let host = supplied_hosts[0].value.as_str().to_owned();
     if request.url() == "/"
+        || request.url() == "/api/mode"
         || request.url() == "/favicon.ico"
         || request.url() == "/manifest.webmanifest"
         || request.url() == "/sw.js"
@@ -111,6 +114,7 @@ fn handle(
             return Ok(());
         }
         match (request.method(), request.url()) {
+            (&Method::Get, "/api/mode") => json(request, 200, serde_json::json!({"mode": "local"})),
             (&Method::Get, "/") => reply(
                 request,
                 200,
