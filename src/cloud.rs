@@ -1369,6 +1369,19 @@ async fn handle_apple_native_auth(
                             .or_else(|| store.config().ok().map(|c| c.name))
                             .unwrap_or_else(|| "Homeberry Cloud Hub".into());
                         let _ = control.register_or_link_hub(tid, &name, Some(&account.id), None);
+                        // Preserve active access when linking a legitimately provisioned (e.g. beta invite)
+                        // Hub to an Apple Account that does not yet have a separate StoreKit entitlement.
+                        if control.evaluate_entitlement(&account.id, now_seconds())?.status
+                            == EntitlementStatus::None
+                        {
+                            let _ = control.set_entitlement(
+                                &account.id,
+                                EntitlementStatus::Active,
+                                "provisioned_hub",
+                                None,
+                                None,
+                            );
+                        }
                     }
                 }
             }

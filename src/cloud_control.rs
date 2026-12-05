@@ -515,10 +515,16 @@ impl ControlStore {
         let ent = self.evaluate_entitlement(&owner_id, now)?;
         match ent.status {
             EntitlementStatus::Active => Ok(TenantWriteAccess::Allowed),
+            EntitlementStatus::None => {
+                // Only block writes when a subscription actually entered grace or expired;
+                // a tenant that was legitimately provisioned via invite/StoreKit and later linked
+                // to an Apple Account without a separate account-level record stays active.
+                Ok(TenantWriteAccess::Allowed)
+            }
             EntitlementStatus::GraceReadonly => Ok(TenantWriteAccess::GraceReadonly {
                 grace_until: ent.grace_until.unwrap_or(now + GRACE_PERIOD_SECONDS),
             }),
-            EntitlementStatus::Expired | EntitlementStatus::None => Ok(TenantWriteAccess::Expired),
+            EntitlementStatus::Expired => Ok(TenantWriteAccess::Expired),
         }
     }
 
