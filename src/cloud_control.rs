@@ -498,6 +498,16 @@ impl ControlStore {
         })
     }
 
+    pub fn tenant_has_owner(&mut self, tenant_id: &str) -> Result<bool> {
+        let owner: Option<ScalarOptText> = diesel::sql_query(
+            "SELECT owner_account_id AS value FROM hubs WHERE tenant_id = ?",
+        )
+        .bind::<Text, _>(tenant_id)
+        .get_result(&mut self.conn)
+        .optional()?;
+        Ok(matches!(owner, Some(ScalarOptText { value: Some(_) })))
+    }
+
     pub fn tenant_write_access(&mut self, tenant_id: &str, now: i64) -> Result<TenantWriteAccess> {
         let owner: Option<ScalarOptText> = diesel::sql_query(
             "SELECT owner_account_id AS value FROM hubs WHERE tenant_id = ?",

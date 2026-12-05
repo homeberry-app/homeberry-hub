@@ -2739,7 +2739,33 @@ async fn handle_tenant_route(
         }
     }
 
-    crate::gateway::handle_cloud_device_request(service, request).await
+    let response = crate::gateway::handle_cloud_device_request(service, request).await;
+    if inner_path == "/v1/manage/overview" && response.status() == StatusCode::OK {
+        if let Ok(body_bytes) = to_bytes(response.into_body(), 512 * 1024).await
+            && let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body_bytes)
+        {
+            let state_clone = state.clone();
+            let tid = tenant_id.clone();
+            let linked = tokio::task::spawn_blocking(move || -> bool {
+                state_clone
+                    .open_control()
+                    .and_then(|mut c| c.tenant_has_owner(&tid))
+                    .unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false);
+            if let Some(obj) = json.as_object_mut() {
+                obj.insert("apple_linked".into(), serde_json::Value::Bool(linked));
+            }
+            return Json(json).into_response();
+        }
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": "overview encoding failed" })),
+        )
+            .into_response();
+    }
+    response
 }
 
 pub fn cloud_router(state: CloudState) -> Router {
