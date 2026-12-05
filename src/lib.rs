@@ -21,6 +21,95 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 pub const MAX_ARCHIVE: usize = 64 * 1024 * 1024 + 35;
 pub const MAX_VAULT_BYTES: i64 = 512 * 1024 * 1024;
 pub const MAX_SNAPSHOTS: i64 = 128;
+pub const MAX_ACTIVE_DEVICES_PER_HUB: i64 = 64;
+
+/// Structured storage/quota/concurrency errors that HTTP handlers can map to exact
+/// status codes and machine-readable JSON `code` fields without leaking internals.
+#[derive(Debug)]
+pub enum StoreError {
+    Busy,
+    DeviceRevoked,
+    RelayRevoked,
+    StaleRelayEnvelope {
+        head: RelayHead,
+    },
+    QuotaExceeded {
+        kind: &'static str,
+        used_bytes: i64,
+        limit_bytes: i64,
+    },
+    PayloadTooLarge {
+        limit_bytes: usize,
+    },
+    UploadsPaused,
+    CapacityReached(&'static str),
+    InvalidInput(&'static str),
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => write!(f, "storage is temporarily busy; retry shortly"),
+            Self::DeviceRevoked => write!(f, "device access revoked"),
+            Self::RelayRevoked => write!(f, "relay link revoked"),
+            Self::StaleRelayEnvelope { .. } => write!(f, "stale relay envelope"),
+            Self::QuotaExceeded {
+                kind,
+                used_bytes,
+                limit_bytes,
+            } => write!(
+                f,
+                "{kind} quota exceeded ({used_bytes} of {limit_bytes} bytes used)"
+            ),
+            Self::PayloadTooLarge { limit_bytes } => {
+                write!(f, "payload exceeds maximum size of {limit_bytes} bytes")
+            }
+            Self::UploadsPaused => write!(f, "new backup uploads are paused"),
+            Self::CapacityReached(msg) => write!(f, "{msg}"),
+            Self::InvalidInput(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {}
+
+pub fn is_sqlite_busy_message(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("database schema is locked")
+        || lower.contains("sqlite_busy")
+        || lower.contains("sqlite_locked")
+}
+
+/// Retries short-lived SQLite `SQLITE_BUSY` / `SQLITE_LOCKED` contention with bounded backoff,
+/// converting persistent contention into `StoreError::Busy` so HTTP callers return `503`.
+pub fn with_busy_retry<T, F>(mut op: F) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+{
+    const BACKOFF_MS: [u64; 4] = [15, 35, 75, 150];
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) => {
+                let busy = err
+                    .downcast_ref::<StoreError>()
+                    .is_some_and(|e| matches!(e, StoreError::Busy))
+                    || is_sqlite_busy_message(&err.to_string());
+                if !busy {
+                    return Err(err);
+                }
+                if attempt >= BACKOFF_MS.len() {
+                    return Err(Box::new(StoreError::Busy));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+        }
+    }
+}
 
 diesel::define_sql_function! {
     #[sql_name = "length"]
@@ -97,70 +186,90 @@ pub fn private_directory(path: &Path) -> Result<()> {
 
 impl Store {
     pub fn open(directory: &Path) -> Result<Self> {
-        private_directory(directory)?;
         let path = directory.join("hub.sqlite3");
+        if !path.exists() {
+            private_directory(directory)?;
+        } else {
+            reject_symlink(directory)?;
+        }
         // Path::exists follows links, so it misses dangling links whose targets
         // SQLite would otherwise create outside the private storage directory.
         reject_symlink(&path)?;
         let path_str = path.to_str().ok_or("Hub storage path is not valid UTF-8")?;
         let mut db = SqliteConnection::establish(path_str)?;
-        db.batch_execute(
-            "PRAGMA busy_timeout = 5000;
-             PRAGMA foreign_keys = ON;
-             PRAGMA cache_size = -1024;
-             PRAGMA temp_store = FILE;",
-        )?;
-        let version: i64 = diesel::sql_query("PRAGMA user_version")
-            .get_result::<PragmaVersion>(&mut db)?
-            .user_version;
+        with_busy_retry(|| {
+            db.batch_execute(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA foreign_keys = ON;
+                 PRAGMA cache_size = -1024;
+                 PRAGMA temp_store = FILE;",
+            )?;
+            Ok(())
+        })?;
+        let version: i64 = with_busy_retry(|| {
+            Ok(diesel::sql_query("PRAGMA user_version")
+                .get_result::<PragmaVersion>(&mut db)?
+                .user_version)
+        })?;
         if version > 4 {
             return Err("unsupported Hub database version".into());
         }
-        if version < 3 {
-            db.batch_execute(
-                "PRAGMA journal_mode = WAL;
-                 PRAGMA synchronous = NORMAL;",
-            )?;
-            db.immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
-                tx.batch_execute(
-                    "CREATE TABLE IF NOT EXISTS vaults (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, revoked INTEGER NOT NULL DEFAULT 0) STRICT;
-                     CREATE TABLE IF NOT EXISTS snapshots (vault TEXT NOT NULL REFERENCES vaults(id), id TEXT NOT NULL, body BLOB NOT NULL, stored_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), PRIMARY KEY(vault,id)) STRICT;
-                     CREATE TABLE IF NOT EXISTS hub_config (singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL, accepting_backups INTEGER NOT NULL, paused INTEGER NOT NULL DEFAULT 0) STRICT;
-                     CREATE TABLE IF NOT EXISTS hub_network (singleton INTEGER PRIMARY KEY CHECK(singleton=1), enabled INTEGER NOT NULL, theme_vault TEXT) STRICT;
-                     CREATE TABLE IF NOT EXISTS hub_claim (singleton INTEGER PRIMARY KEY CHECK(singleton=1), ticket_hash TEXT NOT NULL, expires INTEGER NOT NULL) STRICT;
-                     CREATE TABLE IF NOT EXISTS pairings (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, vault TEXT) STRICT;
-                     CREATE TABLE IF NOT EXISTS devices (vault TEXT PRIMARY KEY, name TEXT NOT NULL, appearance TEXT) STRICT;
-                     CREATE TABLE IF NOT EXISTS relay_mailboxes (id TEXT PRIMARY KEY, creator TEXT NOT NULL REFERENCES vaults(id), writer TEXT NOT NULL REFERENCES vaults(id), sequence INTEGER NOT NULL DEFAULT 0, digest TEXT NOT NULL DEFAULT '', body BLOB, revoked INTEGER NOT NULL DEFAULT 0) STRICT;
-                     CREATE TABLE IF NOT EXISTS admin_auth (singleton INTEGER PRIMARY KEY CHECK(singleton=1), salt BLOB NOT NULL, hash BLOB NOT NULL) STRICT;",
+        if version < 4 {
+            with_busy_retry(|| {
+                db.batch_execute(
+                    "PRAGMA journal_mode = WAL;
+                     PRAGMA synchronous = NORMAL;",
                 )?;
-                diesel::insert_or_ignore_into(schema::hub_config::table)
-                    .values((
-                        schema::hub_config::singleton.eq(1),
-                        schema::hub_config::name.eq(brand::HUB_NAME),
-                        schema::hub_config::accepting_backups.eq(1),
-                        schema::hub_config::paused.eq(0),
-                    ))
-                    .execute(tx)?;
-                diesel::insert_or_ignore_into(schema::hub_network::table)
-                    .values((
-                        schema::hub_network::singleton.eq(1),
-                        schema::hub_network::enabled.eq(0),
-                    ))
-                    .execute(tx)?;
-                tx.batch_execute("PRAGMA user_version = 4;")?;
                 Ok(())
             })?;
-        } else if version == 3 {
-            db.batch_execute("PRAGMA synchronous = NORMAL;")?;
-            db.immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
-                tx.batch_execute(
-                    "ALTER TABLE hub_config ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
-                     PRAGMA user_version = 4;",
-                )?;
-                Ok(())
+            with_busy_retry(|| {
+                db.immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                    // Re-read user_version inside the IMMEDIATE transaction so concurrent
+                    // opens cannot race on schema creation or v3 -> v4 ALTER TABLE.
+                    let current_version: i64 = diesel::sql_query("PRAGMA user_version")
+                        .get_result::<PragmaVersion>(tx)?
+                        .user_version;
+                    if current_version < 3 {
+                        tx.batch_execute(
+                            "CREATE TABLE IF NOT EXISTS vaults (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, revoked INTEGER NOT NULL DEFAULT 0) STRICT;
+                             CREATE TABLE IF NOT EXISTS snapshots (vault TEXT NOT NULL REFERENCES vaults(id), id TEXT NOT NULL, body BLOB NOT NULL, stored_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), PRIMARY KEY(vault,id)) STRICT;
+                             CREATE TABLE IF NOT EXISTS hub_config (singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL, accepting_backups INTEGER NOT NULL, paused INTEGER NOT NULL DEFAULT 0) STRICT;
+                             CREATE TABLE IF NOT EXISTS hub_network (singleton INTEGER PRIMARY KEY CHECK(singleton=1), enabled INTEGER NOT NULL, theme_vault TEXT) STRICT;
+                             CREATE TABLE IF NOT EXISTS hub_claim (singleton INTEGER PRIMARY KEY CHECK(singleton=1), ticket_hash TEXT NOT NULL, expires INTEGER NOT NULL) STRICT;
+                             CREATE TABLE IF NOT EXISTS pairings (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, vault TEXT) STRICT;
+                             CREATE TABLE IF NOT EXISTS devices (vault TEXT PRIMARY KEY, name TEXT NOT NULL, appearance TEXT) STRICT;
+                             CREATE TABLE IF NOT EXISTS relay_mailboxes (id TEXT PRIMARY KEY, creator TEXT NOT NULL REFERENCES vaults(id), writer TEXT NOT NULL REFERENCES vaults(id), sequence INTEGER NOT NULL DEFAULT 0, digest TEXT NOT NULL DEFAULT '', body BLOB, revoked INTEGER NOT NULL DEFAULT 0) STRICT;
+                             CREATE TABLE IF NOT EXISTS admin_auth (singleton INTEGER PRIMARY KEY CHECK(singleton=1), salt BLOB NOT NULL, hash BLOB NOT NULL) STRICT;",
+                        )?;
+                        diesel::insert_or_ignore_into(schema::hub_config::table)
+                            .values((
+                                schema::hub_config::singleton.eq(1),
+                                schema::hub_config::name.eq(brand::HUB_NAME),
+                                schema::hub_config::accepting_backups.eq(1),
+                                schema::hub_config::paused.eq(0),
+                            ))
+                            .execute(tx)?;
+                        diesel::insert_or_ignore_into(schema::hub_network::table)
+                            .values((
+                                schema::hub_network::singleton.eq(1),
+                                schema::hub_network::enabled.eq(0),
+                            ))
+                            .execute(tx)?;
+                        tx.batch_execute("PRAGMA user_version = 4;")?;
+                    } else if current_version == 3 {
+                        tx.batch_execute(
+                            "ALTER TABLE hub_config ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
+                             PRAGMA user_version = 4;",
+                        )?;
+                    }
+                    Ok(())
+                })
             })?;
         } else {
-            db.batch_execute("PRAGMA synchronous = NORMAL;")?;
+            with_busy_retry(|| {
+                db.batch_execute("PRAGMA synchronous = NORMAL;")?;
+                Ok(())
+            })?;
         }
         Ok(Self { db })
     }
@@ -369,82 +478,122 @@ impl Store {
     }
 
     pub fn put(&mut self, vault: &str, bytes: &[u8]) -> Result<Snapshot> {
+        self.put_with_quota(vault, bytes, None)
+    }
+
+    pub fn put_with_quota(
+        &mut self,
+        vault: &str,
+        bytes: &[u8],
+        tenant_quota_bytes: Option<i64>,
+    ) -> Result<Snapshot> {
         if !self.config()?.accepting_backups {
-            return Err("new backup uploads are paused".into());
+            return Err(Box::new(StoreError::UploadsPaused));
         }
         // Only recognize the existing envelope and bounds. Authenticity can only be
         // verified by a client holding its recovery key, never by this opaque store.
-        if bytes.len() < 35 || bytes.len() > MAX_ARCHIVE || !bytes.starts_with(b"PRISM\x01\x02") {
-            return Err("expected a bounded Prism v1 encrypted backup envelope".into());
+        if bytes.len() > MAX_ARCHIVE {
+            return Err(Box::new(StoreError::PayloadTooLarge {
+                limit_bytes: MAX_ARCHIVE,
+            }));
+        }
+        if bytes.len() < 35 || !bytes.starts_with(b"PRISM\x01\x02") {
+            return Err(Box::new(StoreError::InvalidInput(
+                "expected a bounded Prism v1 encrypted backup envelope",
+            )));
         }
         let id = digest(bytes);
-        self.db
-            .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
-                let allowed: bool = diesel::select(exists(
-                    schema::vaults::table
-                        .filter(schema::vaults::id.eq(vault))
-                        .filter(schema::vaults::revoked.eq(0)),
-                ))
-                .get_result(tx)?;
-                if !allowed {
-                    return Err("vault unavailable".into());
-                }
-                let already_exists: bool = diesel::select(exists(
-                    schema::snapshots::table
-                        .filter(schema::snapshots::vault.eq(vault))
-                        .filter(schema::snapshots::id.eq(&id)),
-                ))
-                .get_result(tx)?;
-                if !already_exists {
-                    diesel::insert_into(schema::snapshots::table)
-                        .values((
-                            schema::snapshots::vault.eq(vault),
-                            schema::snapshots::id.eq(&id),
-                            schema::snapshots::body.eq(bytes),
-                        ))
-                        .execute(tx)?;
-                    // Commit the new recovery point and retention together. Failed inserts,
-                    // interrupted transactions or invalid envelopes never prune old backups.
-                    #[derive(QueryableByName)]
-                    struct SnapshotRow {
-                        #[diesel(sql_type = diesel::sql_types::Text)]
-                        id: String,
-                        #[diesel(sql_type = BigInt)]
-                        size: i64,
+        with_busy_retry(|| {
+            self.db
+                .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                    let allowed: bool = diesel::select(exists(
+                        schema::vaults::table
+                            .filter(schema::vaults::id.eq(vault))
+                            .filter(schema::vaults::revoked.eq(0)),
+                    ))
+                    .get_result(tx)?;
+                    if !allowed {
+                        return Err(Box::new(StoreError::DeviceRevoked));
                     }
-                    let rows: Vec<(String, i64)> = diesel::sql_query(
-                        "SELECT id, length(body) AS size FROM snapshots WHERE vault = ? ORDER BY rowid DESC",
-                    )
-                    .bind::<diesel::sql_types::Text, _>(vault)
-                    .load::<SnapshotRow>(tx)?
-                    .into_iter()
-                    .map(|r| (r.id, r.size))
-                    .collect();
-                    for snapshot in expired_snapshots(rows) {
-                        diesel::delete(
-                            schema::snapshots::table
-                                .filter(schema::snapshots::vault.eq(vault))
-                                .filter(schema::snapshots::id.eq(&snapshot)),
+                    let already_exists: bool = diesel::select(exists(
+                        schema::snapshots::table
+                            .filter(schema::snapshots::vault.eq(vault))
+                            .filter(schema::snapshots::id.eq(&id)),
+                    ))
+                    .get_result(tx)?;
+                    if !already_exists {
+                        diesel::insert_into(schema::snapshots::table)
+                            .values((
+                                schema::snapshots::vault.eq(vault),
+                                schema::snapshots::id.eq(&id),
+                                schema::snapshots::body.eq(bytes),
+                            ))
+                            .execute(tx)?;
+                        // Commit the new recovery point and retention together. Failed inserts,
+                        // interrupted transactions or invalid envelopes never prune old backups.
+                        #[derive(QueryableByName)]
+                        struct SnapshotRow {
+                            #[diesel(sql_type = diesel::sql_types::Text)]
+                            id: String,
+                            #[diesel(sql_type = BigInt)]
+                            size: i64,
+                        }
+                        let rows: Vec<(String, i64)> = diesel::sql_query(
+                            "SELECT id, length(body) AS size FROM snapshots WHERE vault = ? ORDER BY rowid DESC",
                         )
-                        .execute(tx)?;
+                        .bind::<diesel::sql_types::Text, _>(vault)
+                        .load::<SnapshotRow>(tx)?
+                        .into_iter()
+                        .map(|r| (r.id, r.size))
+                        .collect();
+                        for snapshot in expired_snapshots(rows) {
+                            diesel::delete(
+                                schema::snapshots::table
+                                    .filter(schema::snapshots::vault.eq(vault))
+                                    .filter(schema::snapshots::id.eq(&snapshot)),
+                            )
+                            .execute(tx)?;
+                        }
+                        if let Some(quota) = tenant_quota_bytes {
+                            let snap_bytes: i64 = diesel::sql_query(
+                                "SELECT COALESCE(sum(length(body)), 0) AS total FROM snapshots",
+                            )
+                            .get_result::<TotalBytes>(tx)?
+                            .total;
+                            let relay_bytes: i64 = diesel::sql_query(
+                                "SELECT COALESCE(sum(length(body)), 0) AS total FROM relay_mailboxes WHERE revoked = 0 AND body IS NOT NULL",
+                            )
+                            .get_result::<TotalBytes>(tx)?
+                            .total;
+                            let total_after = snap_bytes.saturating_add(relay_bytes);
+                            if total_after > quota {
+                                // Returning Err inside immediate_transaction atomically rolls back
+                                // both the insert and any retention pruning above.
+                                return Err(Box::new(StoreError::QuotaExceeded {
+                                    kind: "household_storage",
+                                    used_bytes: total_after.saturating_sub(bytes.len() as i64).max(0),
+                                    limit_bytes: quota,
+                                }));
+                            }
+                        }
                     }
-                }
-                let (snap_id, snap_bytes, snap_stored_at): (String, i64, String) =
-                    schema::snapshots::table
-                        .filter(schema::snapshots::vault.eq(vault))
-                        .filter(schema::snapshots::id.eq(&id))
-                        .select((
-                            schema::snapshots::id,
-                            blob_length(schema::snapshots::body),
-                            schema::snapshots::stored_at,
-                        ))
-                        .first(tx)?;
-                Ok(Snapshot {
-                    id: snap_id,
-                    bytes: snap_bytes,
-                    stored_at: snap_stored_at,
+                    let (snap_id, snap_bytes, snap_stored_at): (String, i64, String) =
+                        schema::snapshots::table
+                            .filter(schema::snapshots::vault.eq(vault))
+                            .filter(schema::snapshots::id.eq(&id))
+                            .select((
+                                schema::snapshots::id,
+                                blob_length(schema::snapshots::body),
+                                schema::snapshots::stored_at,
+                            ))
+                            .first(tx)?;
+                    Ok(Snapshot {
+                        id: snap_id,
+                        bytes: snap_bytes,
+                        stored_at: snap_stored_at,
+                    })
                 })
-            })
+        })
     }
 
     pub fn list(&mut self, vault: &str) -> Result<Vec<Snapshot>> {
@@ -556,5 +705,24 @@ mod retention_tests {
     fn count_limit_does_not_depend_on_backup_size() {
         let rows = (0..130).map(|n| (n.to_string(), 35)).collect();
         assert_eq!(expired_snapshots(rows).len(), 2);
+    }
+
+    #[test]
+    fn busy_retry_recovers_from_transient_contention_and_maps_persistent_busy() {
+        let mut attempts = 0usize;
+        let recovered: usize = with_busy_retry(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Err("database is locked".into())
+            } else {
+                Ok(attempts)
+            }
+        })
+        .unwrap();
+        assert_eq!(recovered, 3);
+
+        let err = with_busy_retry::<(), _>(|| Err("SQLITE_BUSY: database is locked".into()))
+            .unwrap_err();
+        assert!(matches!(err.downcast_ref::<StoreError>(), Some(StoreError::Busy)));
     }
 }

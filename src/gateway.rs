@@ -10,8 +10,8 @@ use axum::{
     routing::any,
 };
 use homeberry_hub::{
-    HubConfig, MAX_ARCHIVE, PairRequest, Result, Store, admin_auth, digest, private_directory,
-    random_secret,
+    HubConfig, MAX_ARCHIVE, PairRequest, Result, Store, StoreError, admin_auth, digest,
+    is_sqlite_busy_message, private_directory, random_secret,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -44,6 +44,84 @@ const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
 const BODY_REPEAT_WINDOW: Duration = Duration::from_secs(300);
 const BODY_REPEAT_MAX_HITS: usize = 4;
 const BODY_REPEAT_MAX_ENTRIES: usize = 512;
+const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const DEFAULT_WRITE_RATE_LIMIT_PER_MIN: usize = 120;
+const DEFAULT_PRESENCE_RATE_LIMIT_PER_MIN: usize = 240;
+const RATE_LIMIT_MAX_BUCKETS: usize = 512;
+
+#[derive(Clone, Debug)]
+pub struct AccessDeniedInfo {
+    pub code: &'static str,
+    pub access_state: &'static str,
+    pub grace_until: Option<i64>,
+    pub error: &'static str,
+}
+
+pub type AccessChecker =
+    Arc<dyn Fn() -> std::result::Result<(), AccessDeniedInfo> + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RateLimitClass {
+    Write,
+    Presence,
+}
+
+/// Bounded per-device sliding-window rate limiter protecting SQLite and tenant I/O from
+/// runaway sync loops or abusive write bursts with clean `429 Too Many Requests` + `Retry-After`.
+pub struct TenantRateLimiter {
+    write_limit: usize,
+    presence_limit: usize,
+    buckets: Mutex<HashMap<(String, RateLimitClass), Vec<std::time::Instant>>>,
+}
+
+impl Default for TenantRateLimiter {
+    fn default() -> Self {
+        Self::with_limits(
+            DEFAULT_WRITE_RATE_LIMIT_PER_MIN,
+            DEFAULT_PRESENCE_RATE_LIMIT_PER_MIN,
+        )
+    }
+}
+
+impl TenantRateLimiter {
+    pub fn with_limits(write_limit: usize, presence_limit: usize) -> Self {
+        Self {
+            write_limit: write_limit.max(1),
+            presence_limit: presence_limit.max(1),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn check(&self, key: &str, class: RateLimitClass) -> std::result::Result<(), u64> {
+        let now = std::time::Instant::now();
+        let limit = match class {
+            RateLimitClass::Write => self.write_limit,
+            RateLimitClass::Presence => self.presence_limit,
+        };
+        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= RATE_LIMIT_MAX_BUCKETS {
+            map.retain(|_, hits| {
+                hits.retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
+                !hits.is_empty()
+            });
+            if map.len() >= RATE_LIMIT_MAX_BUCKETS {
+                map.clear();
+            }
+        }
+        let hits = map.entry((key.to_owned(), class)).or_default();
+        hits.retain(|t| now.saturating_duration_since(*t) < RATE_LIMIT_WINDOW);
+        if hits.len() >= limit {
+            let oldest = hits[0];
+            let retry_after = RATE_LIMIT_WINDOW
+                .saturating_sub(now.saturating_duration_since(oldest))
+                .as_secs()
+                .clamp(1, 60);
+            return Err(retry_after);
+        }
+        hits.push(now);
+        Ok(())
+    }
+}
 
 /// Circuit breaker preventing a stuck or misbehaving client from repeatedly downloading the
 /// exact same immutable relay ciphertext digest over and over and exhausting cloud egress.
@@ -113,16 +191,22 @@ fn etag_matches(if_none_match: Option<&str>, digest_hex: &str) -> bool {
 }
 
 #[derive(Clone, Debug)]
-enum RelayEventKind {
+pub(crate) enum RelayEventKind {
     ChannelUpdated { generation: u64 },
     Published { sender_id: u64, payload: String },
     HubPaused { paused: bool },
+    AccessChanged {
+        code: &'static str,
+        access_state: &'static str,
+        grace_until: Option<i64>,
+    },
+    DeviceRevoked { vault_id: String },
 }
 
 #[derive(Clone, Debug)]
-struct RelayNotice {
-    channel: String,
-    kind: RelayEventKind,
+pub(crate) struct RelayNotice {
+    pub(crate) channel: String,
+    pub(crate) kind: RelayEventKind,
 }
 
 pub struct RelayEventBus {
@@ -159,7 +243,7 @@ impl RelayEventBus {
         self.ws_slots.clone().try_acquire_owned().ok()
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<RelayNotice> {
+    pub(crate) fn subscribe(&self) -> broadcast::Receiver<RelayNotice> {
         self.tx.subscribe()
     }
 
@@ -194,6 +278,31 @@ impl RelayEventBus {
         let _ = self.tx.send(RelayNotice {
             channel: String::new(),
             kind: RelayEventKind::HubPaused { paused },
+        });
+    }
+
+    pub fn notify_access_changed(
+        &self,
+        code: &'static str,
+        access_state: &'static str,
+        grace_until: Option<i64>,
+    ) {
+        let _ = self.tx.send(RelayNotice {
+            channel: String::new(),
+            kind: RelayEventKind::AccessChanged {
+                code,
+                access_state,
+                grace_until,
+            },
+        });
+    }
+
+    pub fn notify_device_revoked(&self, vault_id: impl Into<String>) {
+        let _ = self.tx.send(RelayNotice {
+            channel: String::new(),
+            kind: RelayEventKind::DeviceRevoked {
+                vault_id: vault_id.into(),
+            },
         });
     }
 
@@ -389,41 +498,76 @@ async fn handle_stream_socket(
             event = rx.recv() => {
                 match event {
                     Ok(notice) => {
-                        if let RelayEventKind::HubPaused { paused } = notice.kind {
-                            let msg = serde_json::json!({
-                                "type": "hub_paused",
-                                "paused": paused,
-                            });
-                            let _ = socket.send(Message::Text(msg.to_string().into())).await;
-                            if paused {
+                        match notice.kind {
+                            RelayEventKind::HubPaused { paused } => {
+                                let msg = serde_json::json!({
+                                    "type": "hub_paused",
+                                    "paused": paused,
+                                });
+                                let _ = socket.send(Message::Text(msg.to_string().into())).await;
+                                if paused {
+                                    let _ = socket.send(Message::Close(None)).await;
+                                    break;
+                                }
+                                continue;
+                            }
+                            RelayEventKind::AccessChanged {
+                                code,
+                                access_state,
+                                grace_until,
+                            } => {
+                                let msg = serde_json::json!({
+                                    "type": "entitlement_changed",
+                                    "code": code,
+                                    "access_state": access_state,
+                                    "grace_until": grace_until,
+                                });
+                                let _ = socket.send(Message::Text(msg.to_string().into())).await;
                                 let _ = socket.send(Message::Close(None)).await;
                                 break;
                             }
-                            continue;
-                        }
-                        if !subscribed.contains(&notice.channel) {
-                            continue;
-                        }
-                        let msg = match notice.kind {
-                            RelayEventKind::ChannelUpdated { generation } => serde_json::json!({
-                                "type": "channel_updated",
-                                "channel": notice.channel,
-                                "generation": generation,
-                            }),
-                            RelayEventKind::Published { sender_id, payload } => {
-                                if sender_id == client_id {
+                            RelayEventKind::DeviceRevoked { vault_id: target } => {
+                                if target == vault_id {
+                                    let msg = serde_json::json!({
+                                        "type": "device_revoked",
+                                        "code": "device_revoked",
+                                        "error": "Device access was revoked.",
+                                    });
+                                    let _ =
+                                        socket.send(Message::Text(msg.to_string().into())).await;
+                                    let _ = socket.send(Message::Close(None)).await;
+                                    break;
+                                }
+                                continue;
+                            }
+                            RelayEventKind::ChannelUpdated { generation } => {
+                                if !subscribed.contains(&notice.channel) {
                                     continue;
                                 }
-                                serde_json::json!({
+                                let msg = serde_json::json!({
+                                    "type": "channel_updated",
+                                    "channel": notice.channel,
+                                    "generation": generation,
+                                });
+                                if socket.send(Message::Text(msg.to_string().into())).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            RelayEventKind::Published { sender_id, payload } => {
+                                if !subscribed.contains(&notice.channel) || sender_id == client_id {
+                                    continue;
+                                }
+                                let msg = serde_json::json!({
                                     "type": "event",
                                     "channel": notice.channel,
                                     "payload": payload,
-                                })
+                                });
+                                if socket.send(Message::Text(msg.to_string().into())).await.is_err()
+                                {
+                                    break;
+                                }
                             }
-                            RelayEventKind::HubPaused { .. } => unreachable!(),
-                        };
-                        if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
-                            break;
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
@@ -441,6 +585,19 @@ async fn handle_stream_socket(
             _ = keepalive.tick() => {
                 auth_check_ticks = auth_check_ticks.wrapping_add(1);
                 if auth_check_ticks.is_multiple_of(2) {
+                    if let Some(ref checker) = service.access_checker
+                        && let Err(denied) = checker()
+                    {
+                        let msg = serde_json::json!({
+                            "type": "entitlement_changed",
+                            "code": denied.code,
+                            "access_state": denied.access_state,
+                            "grace_until": denied.grace_until,
+                        });
+                        let _ = socket.send(Message::Text(msg.to_string().into())).await;
+                        let _ = socket.send(Message::Close(None)).await;
+                        break;
+                    }
                     let directory = service.directory.clone();
                     let vault = vault_id.clone();
                     let still_active = tokio::task::spawn_blocking(move || -> bool {
@@ -477,6 +634,7 @@ pub struct Gateway {
     pub presence: Arc<Mutex<PresenceHub>>,
     pub relay_bus: Arc<RelayEventBus>,
     pub body_guard: Arc<BodyDownloadGuard>,
+    pub rate_limiter: Arc<TenantRateLimiter>,
     pub relay_connector: Arc<crate::relay_connector::RelayConnectorManager>,
 }
 
@@ -530,9 +688,114 @@ pub(crate) struct Service {
     pub(crate) directory: PathBuf,
     pub(crate) slots: Arc<Semaphore>,
     pub(crate) gateway: Gateway,
+    pub(crate) tenant_quota_bytes: Option<i64>,
+    pub(crate) access_checker: Option<AccessChecker>,
 }
 fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(serde_json::json!({"error": message}))).into_response()
+}
+
+fn coded_error(status: StatusCode, code: &'static str, message: &str) -> Response {
+    (
+        status,
+        axum::Json(serde_json::json!({
+            "ok": false,
+            "code": code,
+            "error": message,
+        })),
+    )
+        .into_response()
+}
+
+fn map_store_error(err: &(dyn std::error::Error + Send + Sync + 'static)) -> Response {
+    if let Some(store_err) = err.downcast_ref::<StoreError>() {
+        return match store_err {
+            StoreError::Busy => {
+                let mut resp = coded_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "storage_busy",
+                    "Hub storage is temporarily busy; retry shortly.",
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, header::HeaderValue::from_static("2"));
+                resp
+            }
+            StoreError::DeviceRevoked => coded_error(
+                StatusCode::UNAUTHORIZED,
+                "device_revoked",
+                "Device access was revoked.",
+            ),
+            StoreError::RelayRevoked => coded_error(
+                StatusCode::GONE,
+                "relay_revoked",
+                "This sync relay link has been revoked.",
+            ),
+            StoreError::StaleRelayEnvelope { head } => (
+                StatusCode::CONFLICT,
+                axum::Json(serde_json::json!({
+                    "ok": false,
+                    "code": "stale_relay_sequence",
+                    "error": "Stale or conflicting relay sequence; fetch the latest head before retrying.",
+                    "head": head,
+                })),
+            )
+                .into_response(),
+            StoreError::QuotaExceeded {
+                kind,
+                used_bytes,
+                limit_bytes,
+            } => (
+                StatusCode::INSUFFICIENT_STORAGE,
+                axum::Json(serde_json::json!({
+                    "ok": false,
+                    "code": "storage_quota_exceeded",
+                    "quota_kind": kind,
+                    "used_bytes": used_bytes,
+                    "limit_bytes": limit_bytes,
+                    "error": "Household storage quota exceeded.",
+                })),
+            )
+                .into_response(),
+            StoreError::PayloadTooLarge { limit_bytes } => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                axum::Json(serde_json::json!({
+                    "ok": false,
+                    "code": "payload_too_large",
+                    "limit_bytes": limit_bytes,
+                    "error": "Request payload exceeds the maximum allowed size.",
+                })),
+            )
+                .into_response(),
+            StoreError::UploadsPaused => coded_error(
+                StatusCode::CONFLICT,
+                "uploads_paused",
+                "New backup uploads are paused on this Hub.",
+            ),
+            StoreError::CapacityReached(msg) => coded_error(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "capacity_reached",
+                msg,
+            ),
+            StoreError::InvalidInput(msg) => {
+                coded_error(StatusCode::BAD_REQUEST, "invalid_request", msg)
+            }
+        };
+    }
+    if is_sqlite_busy_message(&err.to_string()) {
+        let mut resp = coded_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "storage_busy",
+            "Hub storage is temporarily busy; retry shortly.",
+        );
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("2"));
+        return resp;
+    }
+    coded_error(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "request_rejected",
+        "Request rejected. Check pairing, access, upload pause or vault capacity.",
+    )
 }
 
 fn hub_paused_response() -> Response {
@@ -1135,7 +1398,10 @@ async fn handle_lan_admin(service: Service, request: Request) -> Response {
                 Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
             }
             ("POST", p) if p.starts_with("/admin/revoke/") => {
-                store.revoke(&p[14..])?;
+                let target = &p[14..];
+                if store.revoke(target)? {
+                    gateway.relay_bus.notify_device_revoked(target);
+                }
                 gateway
                     .events
                     .record("warn", "admin", "Device access revoked by admin");
@@ -1560,7 +1826,11 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                 "auth",
                 format!("{method} {category} -> 401 (unauthorized)"),
             );
-            return error(StatusCode::UNAUTHORIZED, "Hub access unavailable");
+            return coded_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized_device",
+                "Hub access unavailable",
+            );
         }
         Ok(Err(err)) if err.to_string().contains("disabled") => {
             service.gateway.events.record(
@@ -1568,7 +1838,11 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                 "auth",
                 format!("{method} {category} -> 401 (local connections disabled)"),
             );
-            return error(StatusCode::UNAUTHORIZED, "Hub access unavailable");
+            return coded_error(
+                StatusCode::UNAUTHORIZED,
+                "network_disabled",
+                "Hub access unavailable",
+            );
         }
         _ => {
             service.gateway.events.record(
@@ -1576,7 +1850,14 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                 "gateway",
                 format!("{method} {category} -> 503 (storage busy)"),
             );
-            return error(StatusCode::SERVICE_UNAVAILABLE, "Hub is busy; retry later");
+            let mut resp = coded_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_busy",
+                "Hub is busy; retry later",
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("2"));
+            return resp;
         }
     };
     let limit = if relay {
@@ -1599,7 +1880,38 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         .and_then(|s| s.parse::<usize>().ok())
         .is_some_and(|n| n > limit)
     {
-        return error(StatusCode::PAYLOAD_TOO_LARGE, "request too large");
+        return coded_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            "request too large",
+        );
+    }
+    // Enforce per-device request rate limits on mutating sync/backup/presence writes before
+    // buffering large bodies or opening SQLite write transactions.
+    if method == axum::http::Method::POST {
+        let is_presence_or_wait = path.ends_with("/presence") || path == "/v1/relay/wait";
+        let rate_class = if is_presence_or_wait {
+            RateLimitClass::Presence
+        } else {
+            RateLimitClass::Write
+        };
+        let bucket_key = vault.as_deref().unwrap_or("pairing");
+        if let Err(retry_after) = service.gateway.rate_limiter.check(bucket_key, rate_class) {
+            service.gateway.events.record(
+                "warn",
+                category,
+                format!("POST {category} -> 429 (rate limited for {retry_after}s)"),
+            );
+            let mut resp = coded_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "Too many sync requests; retry shortly.",
+            );
+            if let Ok(val) = header::HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return resp;
+        }
     }
     let bytes = match tokio::time::timeout(
         Duration::from_secs(30),
@@ -1608,7 +1920,36 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
     .await
     {
         Ok(Ok(b)) => b,
-        _ => return error(StatusCode::BAD_REQUEST, "incomplete or oversized request"),
+        Ok(Err(err)) => {
+            let mut cursor: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+            let mut oversized = false;
+            while let Some(e) = cursor {
+                if e.to_string().to_ascii_lowercase().contains("length limit exceeded") {
+                    oversized = true;
+                    break;
+                }
+                cursor = e.source();
+            }
+            if oversized {
+                return coded_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "payload_too_large",
+                    "request too large",
+                );
+            }
+            return coded_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "incomplete or invalid request body",
+            );
+        }
+        Err(_) => {
+            return coded_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "request_timeout",
+                "request body read timed out",
+            );
+        }
     };
     if method == axum::http::Method::POST && path == "/v1/relay/wait" {
         if hub_is_paused {
@@ -1626,8 +1967,8 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         fn default_wait_timeout_ms() -> u64 {
             20_000
         }
-        let Some(_vault_id) = vault else {
-            return error(StatusCode::UNAUTHORIZED, "unauthorized");
+        let Some(wait_vault_id) = vault else {
+            return coded_error(StatusCode::UNAUTHORIZED, "unauthorized", "unauthorized");
         };
         let input: WaitRequest = match serde_json::from_slice(&bytes) {
             Ok(v) => v,
@@ -1669,14 +2010,43 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Ok(notice)) => {
-                    if matches!(notice.kind, RelayEventKind::HubPaused { paused: true }) {
-                        return hub_paused_response();
-                    }
-                    if matches!(notice.kind, RelayEventKind::ChannelUpdated { .. })
-                        && normalized_channels.contains(&notice.channel)
-                    {
-                        matched.push(notice.channel);
-                        break;
+                    match notice.kind {
+                        RelayEventKind::HubPaused { paused: true } => {
+                            return hub_paused_response();
+                        }
+                        RelayEventKind::AccessChanged {
+                            code,
+                            access_state,
+                            grace_until,
+                        } => {
+                            return (
+                                StatusCode::PAYMENT_REQUIRED,
+                                axum::Json(serde_json::json!({
+                                    "ok": false,
+                                    "code": code,
+                                    "access_state": access_state,
+                                    "grace_until": grace_until,
+                                    "error": "Cloud Hub subscription access changed.",
+                                })),
+                            )
+                                .into_response();
+                        }
+                        RelayEventKind::DeviceRevoked { vault_id: target }
+                            if target == wait_vault_id =>
+                        {
+                            return coded_error(
+                                StatusCode::UNAUTHORIZED,
+                                "device_revoked",
+                                "Device access was revoked.",
+                            );
+                        }
+                        RelayEventKind::ChannelUpdated { .. }
+                            if normalized_channels.contains(&notice.channel) =>
+                        {
+                            matched.push(notice.channel);
+                            break;
+                        }
+                        _ => {}
                     }
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
@@ -1697,10 +2067,15 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
     }
     let directory = service.directory;
     let gateway = service.gateway.clone();
+    let tenant_quota_bytes = service.tenant_quota_bytes;
     let result = tokio::task::spawn_blocking(move || -> Result<Response> {
         let mut store = Store::open(&directory)?;
         if !store.network_enabled()? {
-            return Ok(error(StatusCode::FORBIDDEN, "local connections disabled"));
+            return Ok(coded_error(
+                StatusCode::FORBIDDEN,
+                "network_disabled",
+                "local connections disabled",
+            ));
         }
         if pairing {
             let input = serde_json::from_slice::<PairRequest>(&bytes)?;
@@ -1713,7 +2088,11 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         let vault = vault.ok_or("unauthorized")?;
         // Authorization is rechecked at storage mutations; revocation must also gate reads.
         if !store.vault_active(&vault)? {
-            return Ok(error(StatusCode::UNAUTHORIZED, "device access revoked"));
+            return Ok(coded_error(
+                StatusCode::UNAUTHORIZED,
+                "device_revoked",
+                "device access revoked",
+            ));
         }
         let paused = store.is_paused()?;
         let allowed_while_paused = (method == axum::http::Method::POST
@@ -1762,14 +2141,17 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                     )
                 }
                 ("POST", [_]) => {
-                    let head = store.relay_put(
+                    let (head, advanced) = store.relay_put_with_quota(
                         &vault,
                         channel,
                         &relay_capability,
                         relay_sequence,
                         &bytes,
+                        tenant_quota_bytes,
                     )?;
-                    service.gateway.relay_bus.notify(channel);
+                    if advanced {
+                        service.gateway.relay_bus.notify(channel);
+                    }
                     Ok(axum::Json(head).into_response())
                 }
                 ("GET", [_, "body"]) => {
@@ -1857,7 +2239,7 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                         .gateway
                         .presence
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .heartbeat_bound(
                             channel,
                             &relay_capability,
@@ -1908,9 +2290,10 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
             return Ok(axum::Json(serde_json::json!({"ok":true})).into_response());
         }
         match (method.as_str(), path.as_str()) {
-            ("POST", "/v1/backups") => Ok(axum::Json(
-                serde_json::json!({"receipt":store.put(&vault,&bytes)?,"durability":"hub-storage"}),
-            )
+            ("POST", "/v1/backups") => Ok(axum::Json(serde_json::json!({
+                "receipt": store.put_with_quota(&vault, &bytes, tenant_quota_bytes)?,
+                "durability": "hub-storage",
+            }))
             .into_response()),
             ("GET", "/v1/backups") => Ok(axum::Json(
                 serde_json::json!({
@@ -2035,6 +2418,7 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                 if !store.revoke(id)? {
                     return Ok(error(StatusCode::NOT_FOUND, "device not found"));
                 }
+                gateway.relay_bus.notify_device_revoked(id);
                 gateway
                     .events
                     .record("warn", "manage", "Device access revoked from paired device");
@@ -2090,10 +2474,17 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
     .await;
     let mut response = match result {
         Ok(Ok(r)) => r,
-        _ => error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "Request rejected. Check pairing, access, upload pause or vault capacity.",
-        ),
+        Ok(Err(err)) => map_store_error(err.as_ref()),
+        Err(_) => {
+            let mut resp = coded_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_busy",
+                "Hub is temporarily busy; retry shortly.",
+            );
+            resp.headers_mut()
+                .insert(header::RETRY_AFTER, header::HeaderValue::from_static("2"));
+            resp
+        }
     };
     let status = response.status().as_u16();
     let level = if status >= 500 {
@@ -2135,6 +2526,7 @@ pub fn start(directory: &Path, address: &str, events: crate::events::EventLog) -
         presence: Arc::new(Mutex::new(PresenceHub::default())),
         relay_bus: Arc::new(RelayEventBus::default()),
         body_guard: Arc::new(BodyDownloadGuard::default()),
+        rate_limiter: Arc::new(TenantRateLimiter::default()),
         relay_connector: crate::relay_connector::RelayConnectorManager::new(directory),
     };
     let copy = gateway.clone();
@@ -2199,6 +2591,8 @@ pub fn start(directory: &Path, address: &str, events: crate::events::EventLog) -
                     directory,
                     slots: Arc::new(Semaphore::new(32)),
                     gateway: copy.clone(),
+                    tenant_quota_bytes: None,
+                    access_checker: None,
                 });
                 let mut server = axum_server::from_tcp_rustls(listener, config)?;
                 copy.alive.store(true, Ordering::SeqCst);
@@ -2257,8 +2651,11 @@ mod tests {
                 presence: Arc::new(Mutex::new(PresenceHub::default())),
                 relay_bus: Arc::new(RelayEventBus::default()),
                 body_guard: Arc::new(BodyDownloadGuard::default()),
+                rate_limiter: Arc::new(TenantRateLimiter::default()),
                 relay_connector: crate::relay_connector::RelayConnectorManager::new(dir.path()),
             },
+            tenant_quota_bytes: None,
+            access_checker: None,
         };
         (dir, service)
     }
@@ -3025,5 +3422,166 @@ mod tests {
             handle(State(service.clone()), relay_ok).await.status(),
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_write_bursts_idempotent_retries_stale_conflict_and_rate_limit() {
+        let (dir, mut service) = test_service();
+        service.slots = Arc::new(Semaphore::new(16));
+        service.tenant_quota_bytes = Some(4096);
+        let mut store = Store::open(dir.path()).unwrap();
+        let (secret, _) = store.create_pairing().unwrap();
+        let token = "e".repeat(64);
+        let _vault = store
+            .pair(PairRequest {
+                invitation: secret,
+                token: token.clone(),
+                name: "Burst Phone".into(),
+            })
+            .unwrap();
+        drop(store);
+
+        // 1. Concurrent burst of 12 distinct relay channel writes against the same SQLite DB:
+        //    no SQLITE_BUSY panics, no 422s, all commit cleanly.
+        let mut tasks = Vec::new();
+        for i in 0..12u8 {
+            let svc = service.clone();
+            let tok = token.clone();
+            tasks.push(tokio::spawn(async move {
+                let cap = format!("{i:064x}");
+                let ch = digest(cap.as_bytes());
+                let mut env = b"PRSMRL01".to_vec();
+                env.extend_from_slice(&1u64.to_be_bytes());
+                env.extend_from_slice(&[i.wrapping_add(1); 64]);
+                let req = Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri(format!("/v1/relay/{ch}"))
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .header("X-Prism-Relay-Capability", &cap)
+                    .header("X-Prism-Relay-Sequence", "1")
+                    .body(Body::from(env))
+                    .unwrap();
+                handle(State(svc), req).await.status()
+            }));
+        }
+        for t in tasks {
+            assert_eq!(t.await.unwrap(), StatusCode::OK);
+        }
+
+        // 2. Idempotent relay retry does NOT emit a duplicate RelayEventBus notification,
+        //    and out-of-order / conflicting sequence returns structured 409 Conflict with head.
+        let cap0 = format!("{:064x}", 0u8);
+        let ch0 = digest(cap0.as_bytes());
+        let mut env1 = b"PRSMRL01".to_vec();
+        env1.extend_from_slice(&1u64.to_be_bytes());
+        env1.extend_from_slice(&[1u8; 64]);
+
+        let mut bus_rx = service.gateway.relay_bus.subscribe();
+        let retry_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(format!("/v1/relay/{ch0}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("X-Prism-Relay-Capability", &cap0)
+            .header("X-Prism-Relay-Sequence", "1")
+            .body(Body::from(env1.clone()))
+            .unwrap();
+        assert_eq!(handle(State(service.clone()), retry_req).await.status(), StatusCode::OK);
+        assert!(
+            bus_rx.try_recv().is_err(),
+            "idempotent relay retry must not re-fire channel_updated"
+        );
+
+        let mut env2 = b"PRSMRL01".to_vec();
+        env2.extend_from_slice(&2u64.to_be_bytes());
+        env2.extend_from_slice(&[2u8; 64]);
+        let advance_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(format!("/v1/relay/{ch0}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("X-Prism-Relay-Capability", &cap0)
+            .header("X-Prism-Relay-Sequence", "2")
+            .body(Body::from(env2))
+            .unwrap();
+        assert_eq!(handle(State(service.clone()), advance_req).await.status(), StatusCode::OK);
+        assert!(bus_rx.try_recv().is_ok());
+
+        // Out-of-order older sequence 1 -> 409 Conflict with current head (sequence: 2).
+        let stale_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(format!("/v1/relay/{ch0}"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("X-Prism-Relay-Capability", &cap0)
+            .header("X-Prism-Relay-Sequence", "1")
+            .body(Body::from(env1))
+            .unwrap();
+        let stale_res = handle(State(service.clone()), stale_req).await;
+        assert_eq!(stale_res.status(), StatusCode::CONFLICT);
+        let stale_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(stale_res.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(stale_json["code"], "stale_relay_sequence");
+        assert_eq!(stale_json["head"]["sequence"], 2);
+
+        // 3. Household storage quota rejection (507) rolls back atomically without data loss.
+        let mut big_backup = b"PRISM\x01\x02".to_vec();
+        big_backup.extend_from_slice(&[0x55; 3800]);
+        let quota_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/v1/backups")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(big_backup))
+            .unwrap();
+        let quota_res = handle(State(service.clone()), quota_req).await;
+        assert_eq!(quota_res.status(), StatusCode::INSUFFICIENT_STORAGE);
+        let quota_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(quota_res.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(quota_json["code"], "storage_quota_exceeded");
+        assert_eq!(quota_json["limit_bytes"], 4096);
+
+        // 4. Oversized payload without Content-Length returns 413 Payload Too Large.
+        let oversized_body = vec![b'x'; 5000];
+        let oversize_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/v1/hub-name")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(oversized_body))
+            .unwrap();
+        let oversize_res = handle(State(service.clone()), oversize_req).await;
+        assert_eq!(oversize_res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let oversize_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(oversize_res.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(oversize_json["code"], "payload_too_large");
+
+        // 5. SQLITE_BUSY error maps cleanly to 503 Service Unavailable + Retry-After.
+        let busy_resp = map_store_error(&StoreError::Busy);
+        assert_eq!(busy_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(busy_resp.headers().contains_key(header::RETRY_AFTER));
+        let busy_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(busy_resp.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(busy_json["code"], "storage_busy");
+
+        // 6. Per-device write rate limiter returns 429 Too Many Requests + Retry-After.
+        service.gateway.rate_limiter = Arc::new(TenantRateLimiter::with_limits(2, 10));
+        for attempt in 0..3 {
+            let mut small = b"PRISM\x01\x02".to_vec();
+            small.extend_from_slice(&[attempt; 40]);
+            let req = Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/backups")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(small))
+                .unwrap();
+            let res = handle(State(service.clone()), req).await;
+            if attempt < 2 {
+                assert_eq!(res.status(), StatusCode::OK);
+            } else {
+                assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert!(res.headers().contains_key(header::RETRY_AFTER));
+                let body: serde_json::Value =
+                    serde_json::from_slice(&to_bytes(res.into_body(), 1024).await.unwrap())
+                        .unwrap();
+                assert_eq!(body["code"], "rate_limited");
+            }
+        }
     }
 }

@@ -18,7 +18,7 @@ pub struct RelayHead {
 
 fn capability(channel: &str, secret: &str) -> Result<()> {
     homeberry_sync_core::verify_capability(channel, secret)
-        .map_err(|_| "invalid relay capability".into())
+        .map_err(|_| Box::new(StoreError::InvalidInput("invalid relay capability")).into())
 }
 
 fn authorized(db: &mut SqliteConnection, vault: &str) -> Result<()> {
@@ -29,7 +29,7 @@ fn authorized(db: &mut SqliteConnection, vault: &str) -> Result<()> {
     ))
     .get_result(db)?;
     if !active {
-        return Err("device access revoked".into());
+        return Err(Box::new(StoreError::DeviceRevoked));
     }
     Ok(())
 }
@@ -81,71 +81,117 @@ impl Store {
         sequence: i64,
         body: &[u8],
     ) -> Result<RelayHead> {
+        self.relay_put_with_quota(vault, channel, secret, sequence, body, None)
+            .map(|(head, _)| head)
+    }
+
+    /// Stores a relay envelope atomically, returning `(head, advanced)`.
+    /// `advanced` is `false` on an idempotent retry of the exact same `(sequence, digest)`
+    /// so callers avoid broadcasting spurious channel notifications.
+    pub fn relay_put_with_quota(
+        &mut self,
+        vault: &str,
+        channel: &str,
+        secret: &str,
+        sequence: i64,
+        body: &[u8],
+        tenant_quota_bytes: Option<i64>,
+    ) -> Result<(RelayHead, bool)> {
         capability(channel, secret)?;
-        if sequence <= 0
-            || body.len() < 44
-            || body.len() > MAX_RELAY_BYTES
-            || !body.starts_with(b"PRSMRL01")
-        {
-            return Err("invalid relay envelope".into());
+        if body.len() > MAX_RELAY_BYTES {
+            return Err(Box::new(StoreError::PayloadTooLarge {
+                limit_bytes: MAX_RELAY_BYTES,
+            }));
+        }
+        if sequence <= 0 || body.len() < 44 || !body.starts_with(b"PRSMRL01") {
+            return Err(Box::new(StoreError::InvalidInput("invalid relay envelope")));
         }
         let embedded = u64::from_be_bytes(body[8..16].try_into()?);
         if embedded != sequence as u64 {
-            return Err("relay sequence mismatch".into());
+            return Err(Box::new(StoreError::InvalidInput("relay sequence mismatch")));
         }
         let id = digest(body);
-        self.db
-            .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
-                authorized(tx, vault)?;
-                let current = head(tx, channel)?;
-                if current.revoked {
-                    return Err("relay link revoked".into());
-                }
-                if sequence < current.sequence
-                    || (sequence == current.sequence && id != current.id)
-                {
-                    return Err("stale relay envelope".into());
-                }
-                if sequence == current.sequence {
-                    return Ok(current);
-                }
-                let count: i64 = schema::relay_mailboxes::table
-                    .filter(schema::relay_mailboxes::creator.eq(vault))
-                    .select(count_star())
-                    .first(tx)?;
-                if current.sequence == 0 && count >= MAX_MAILBOXES {
-                    return Err("relay channel capacity reached".into());
-                }
-                let total: i64 = diesel::sql_query(
-                    "SELECT coalesce(sum(length(body)), 0) AS total FROM relay_mailboxes WHERE writer = ? AND id <> ?",
-                )
-                .bind::<diesel::sql_types::Text, _>(vault)
-                .bind::<diesel::sql_types::Text, _>(channel)
-                .get_result::<TotalBytes>(tx)?
-                .total;
-                if total + body.len() as i64 > MAX_RELAY_STORAGE {
-                    return Err("relay storage capacity reached".into());
-                }
-                diesel::insert_into(schema::relay_mailboxes::table)
-                    .values((
-                        schema::relay_mailboxes::id.eq(channel),
-                        schema::relay_mailboxes::creator.eq(vault),
-                        schema::relay_mailboxes::writer.eq(vault),
-                        schema::relay_mailboxes::sequence.eq(sequence),
-                        schema::relay_mailboxes::digest.eq(&id),
-                        schema::relay_mailboxes::body.eq(Some(body)),
-                    ))
-                    .on_conflict(schema::relay_mailboxes::id)
-                    .do_update()
-                    .set((
-                        schema::relay_mailboxes::writer.eq(vault),
-                        schema::relay_mailboxes::sequence.eq(sequence),
-                        schema::relay_mailboxes::digest.eq(&id),
-                        schema::relay_mailboxes::body.eq(Some(body)),
-                    ))
-                    .execute(tx)?;
-                head(tx, channel)
-            })
+        with_busy_retry(|| {
+            self.db
+                .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                    authorized(tx, vault)?;
+                    let current = head(tx, channel)?;
+                    if current.revoked {
+                        return Err(Box::new(StoreError::RelayRevoked));
+                    }
+                    if sequence < current.sequence
+                        || (sequence == current.sequence && id != current.id)
+                    {
+                        return Err(Box::new(StoreError::StaleRelayEnvelope { head: current }));
+                    }
+                    if sequence == current.sequence {
+                        return Ok((current, false));
+                    }
+                    let count: i64 = schema::relay_mailboxes::table
+                        .filter(schema::relay_mailboxes::creator.eq(vault))
+                        .select(count_star())
+                        .first(tx)?;
+                    if current.sequence == 0 && count >= MAX_MAILBOXES {
+                        return Err(Box::new(StoreError::CapacityReached(
+                            "relay channel capacity reached",
+                        )));
+                    }
+                    let total: i64 = diesel::sql_query(
+                        "SELECT coalesce(sum(length(body)), 0) AS total FROM relay_mailboxes WHERE writer = ? AND id <> ?",
+                    )
+                    .bind::<diesel::sql_types::Text, _>(vault)
+                    .bind::<diesel::sql_types::Text, _>(channel)
+                    .get_result::<TotalBytes>(tx)?
+                    .total;
+                    if total + body.len() as i64 > MAX_RELAY_STORAGE {
+                        return Err(Box::new(StoreError::QuotaExceeded {
+                            kind: "relay_vault_storage",
+                            used_bytes: total,
+                            limit_bytes: MAX_RELAY_STORAGE,
+                        }));
+                    }
+                    if let Some(quota) = tenant_quota_bytes {
+                        let snap_bytes: i64 = diesel::sql_query(
+                            "SELECT COALESCE(sum(length(body)), 0) AS total FROM snapshots",
+                        )
+                        .get_result::<TotalBytes>(tx)?
+                        .total;
+                        let other_relay_bytes: i64 = diesel::sql_query(
+                            "SELECT COALESCE(sum(length(body)), 0) AS total FROM relay_mailboxes WHERE revoked = 0 AND body IS NOT NULL AND id <> ?",
+                        )
+                        .bind::<diesel::sql_types::Text, _>(channel)
+                        .get_result::<TotalBytes>(tx)?
+                        .total;
+                        let used = snap_bytes.saturating_add(other_relay_bytes);
+                        if used.saturating_add(body.len() as i64) > quota {
+                            return Err(Box::new(StoreError::QuotaExceeded {
+                                kind: "household_storage",
+                                used_bytes: used,
+                                limit_bytes: quota,
+                            }));
+                        }
+                    }
+                    diesel::insert_into(schema::relay_mailboxes::table)
+                        .values((
+                            schema::relay_mailboxes::id.eq(channel),
+                            schema::relay_mailboxes::creator.eq(vault),
+                            schema::relay_mailboxes::writer.eq(vault),
+                            schema::relay_mailboxes::sequence.eq(sequence),
+                            schema::relay_mailboxes::digest.eq(&id),
+                            schema::relay_mailboxes::body.eq(Some(body)),
+                        ))
+                        .on_conflict(schema::relay_mailboxes::id)
+                        .do_update()
+                        .set((
+                            schema::relay_mailboxes::writer.eq(vault),
+                            schema::relay_mailboxes::sequence.eq(sequence),
+                            schema::relay_mailboxes::digest.eq(&id),
+                            schema::relay_mailboxes::body.eq(Some(body)),
+                        ))
+                        .execute(tx)?;
+                    Ok((head(tx, channel)?, true))
+                })
+        })
     }
 
     pub fn relay_body(
@@ -174,52 +220,58 @@ impl Store {
         id: &str,
     ) -> Result<()> {
         capability(channel, secret)?;
-        self.db
-            .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
-                authorized(tx, vault)?;
-                diesel::update(
-                    schema::relay_mailboxes::table
-                        .filter(schema::relay_mailboxes::id.eq(channel))
-                        .filter(schema::relay_mailboxes::sequence.eq(sequence))
-                        .filter(schema::relay_mailboxes::digest.eq(id)),
-                )
-                .set(schema::relay_mailboxes::body.eq(None::<Vec<u8>>))
-                .execute(tx)?;
-                Ok(())
-            })
+        with_busy_retry(|| {
+            self.db
+                .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                    authorized(tx, vault)?;
+                    diesel::update(
+                        schema::relay_mailboxes::table
+                            .filter(schema::relay_mailboxes::id.eq(channel))
+                            .filter(schema::relay_mailboxes::sequence.eq(sequence))
+                            .filter(schema::relay_mailboxes::digest.eq(id)),
+                    )
+                    .set(schema::relay_mailboxes::body.eq(None::<Vec<u8>>))
+                    .execute(tx)?;
+                    Ok(())
+                })
+        })
     }
 
     pub fn relay_revoke(&mut self, vault: &str, channel: &str, secret: &str) -> Result<()> {
         capability(channel, secret)?;
-        self.db
-            .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
-                authorized(tx, vault)?;
-                let count: i64 = schema::relay_mailboxes::table
-                    .filter(schema::relay_mailboxes::creator.eq(vault))
-                    .select(count_star())
-                    .first(tx)?;
-                let already_exists: bool = diesel::select(exists(
-                    schema::relay_mailboxes::table.filter(schema::relay_mailboxes::id.eq(channel)),
-                ))
-                .get_result(tx)?;
-                if !already_exists && count >= MAX_MAILBOXES {
-                    return Err("relay channel capacity reached".into());
-                }
-                diesel::insert_into(schema::relay_mailboxes::table)
-                    .values((
-                        schema::relay_mailboxes::id.eq(channel),
-                        schema::relay_mailboxes::creator.eq(vault),
-                        schema::relay_mailboxes::writer.eq(vault),
-                        schema::relay_mailboxes::revoked.eq(1),
+        with_busy_retry(|| {
+            self.db
+                .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                    authorized(tx, vault)?;
+                    let count: i64 = schema::relay_mailboxes::table
+                        .filter(schema::relay_mailboxes::creator.eq(vault))
+                        .select(count_star())
+                        .first(tx)?;
+                    let already_exists: bool = diesel::select(exists(
+                        schema::relay_mailboxes::table.filter(schema::relay_mailboxes::id.eq(channel)),
                     ))
-                    .on_conflict(schema::relay_mailboxes::id)
-                    .do_update()
-                    .set((
-                        schema::relay_mailboxes::revoked.eq(1),
-                        schema::relay_mailboxes::body.eq(None::<Vec<u8>>),
-                    ))
-                    .execute(tx)?;
-                Ok(())
-            })
+                    .get_result(tx)?;
+                    if !already_exists && count >= MAX_MAILBOXES {
+                        return Err(Box::new(StoreError::CapacityReached(
+                            "relay channel capacity reached",
+                        )));
+                    }
+                    diesel::insert_into(schema::relay_mailboxes::table)
+                        .values((
+                            schema::relay_mailboxes::id.eq(channel),
+                            schema::relay_mailboxes::creator.eq(vault),
+                            schema::relay_mailboxes::writer.eq(vault),
+                            schema::relay_mailboxes::revoked.eq(1),
+                        ))
+                        .on_conflict(schema::relay_mailboxes::id)
+                        .do_update()
+                        .set((
+                            schema::relay_mailboxes::revoked.eq(1),
+                            schema::relay_mailboxes::body.eq(None::<Vec<u8>>),
+                        ))
+                        .execute(tx)?;
+                    Ok(())
+                })
+        })
     }
 }

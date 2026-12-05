@@ -33,14 +33,23 @@ impl Store {
     }
 
     pub fn set_network_enabled(&mut self, enabled: bool) -> Result<()> {
-        diesel::update(schema::hub_network::table.filter(schema::hub_network::singleton.eq(1)))
-            .set(schema::hub_network::enabled.eq(i32::from(enabled)))
-            .execute(&mut self.db)?;
-        if !enabled {
-            diesel::delete(schema::pairings::table.filter(schema::pairings::vault.is_null()))
-                .execute(&mut self.db)?;
-        }
-        Ok(())
+        with_busy_retry(|| {
+            self.db
+                .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                    diesel::update(
+                        schema::hub_network::table.filter(schema::hub_network::singleton.eq(1)),
+                    )
+                    .set(schema::hub_network::enabled.eq(i32::from(enabled)))
+                    .execute(tx)?;
+                    if !enabled {
+                        diesel::delete(
+                            schema::pairings::table.filter(schema::pairings::vault.is_null()),
+                        )
+                        .execute(tx)?;
+                    }
+                    Ok(())
+                })
+        })
     }
 
     pub fn pairing_status(&mut self, hash: &str) -> Result<&'static str> {
@@ -62,23 +71,27 @@ impl Store {
         let secret = random_secret()?;
         let expires = now_seconds() + 300;
         let secret_hash = digest(secret.as_bytes());
-        self.db
-            .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
-                diesel::delete(schema::pairings::table.filter(schema::pairings::vault.is_null()))
+        with_busy_retry(|| {
+            self.db
+                .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                    diesel::delete(
+                        schema::pairings::table.filter(schema::pairings::vault.is_null()),
+                    )
                     .execute(tx)?;
-                diesel::update(
-                    schema::hub_network::table.filter(schema::hub_network::singleton.eq(1)),
-                )
-                .set(schema::hub_network::enabled.eq(1))
-                .execute(tx)?;
-                diesel::insert_into(schema::pairings::table)
-                    .values((
-                        schema::pairings::hash.eq(&secret_hash),
-                        schema::pairings::expires.eq(expires),
-                    ))
+                    diesel::update(
+                        schema::hub_network::table.filter(schema::hub_network::singleton.eq(1)),
+                    )
+                    .set(schema::hub_network::enabled.eq(1))
                     .execute(tx)?;
-                Ok(())
-            })?;
+                    diesel::insert_into(schema::pairings::table)
+                        .values((
+                            schema::pairings::hash.eq(&secret_hash),
+                            schema::pairings::expires.eq(expires),
+                        ))
+                        .execute(tx)?;
+                    Ok(())
+                })
+        })?;
         Ok((secret, expires))
     }
 
@@ -159,34 +172,38 @@ impl Store {
         let secret = random_secret()?;
         let expires = now_seconds() + 300;
         let secret_hash = digest(secret.as_bytes());
-        self.db
-            .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
-                diesel::delete(
-                    schema::pairings::table
-                        .filter(schema::pairings::vault.is_null())
-                        .filter(schema::pairings::expires.le(now_seconds())),
-                )
-                .execute(tx)?;
-                let count: i64 = schema::pairings::table
-                    .filter(schema::pairings::vault.is_null())
-                    .select(count_star())
-                    .first(tx)?;
-                if count >= 32 {
-                    return Err("too many pending pairings".into());
-                }
-                diesel::update(
-                    schema::hub_network::table.filter(schema::hub_network::singleton.eq(1)),
-                )
-                .set(schema::hub_network::enabled.eq(1))
-                .execute(tx)?;
-                diesel::insert_into(schema::pairings::table)
-                    .values((
-                        schema::pairings::hash.eq(&secret_hash),
-                        schema::pairings::expires.eq(expires),
-                    ))
+        with_busy_retry(|| {
+            self.db
+                .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                    diesel::delete(
+                        schema::pairings::table
+                            .filter(schema::pairings::vault.is_null())
+                            .filter(schema::pairings::expires.le(now_seconds())),
+                    )
                     .execute(tx)?;
-                Ok(())
-            })?;
+                    let count: i64 = schema::pairings::table
+                        .filter(schema::pairings::vault.is_null())
+                        .select(count_star())
+                        .first(tx)?;
+                    if count >= 32 {
+                        return Err(Box::new(StoreError::CapacityReached(
+                            "too many pending pairings",
+                        )));
+                    }
+                    diesel::update(
+                        schema::hub_network::table.filter(schema::hub_network::singleton.eq(1)),
+                    )
+                    .set(schema::hub_network::enabled.eq(1))
+                    .execute(tx)?;
+                    diesel::insert_into(schema::pairings::table)
+                        .values((
+                            schema::pairings::hash.eq(&secret_hash),
+                            schema::pairings::expires.eq(expires),
+                        ))
+                        .execute(tx)?;
+                    Ok(())
+                })
+        })?;
         Ok((secret, expires))
     }
 
@@ -199,65 +216,81 @@ impl Store {
                 .iter()
                 .any(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
         {
-            return Err("invalid pairing".into());
+            return Err(Box::new(StoreError::InvalidInput("invalid pairing")));
         }
         let invite = digest(input.invitation.as_bytes());
         let token_hash = digest(input.token.as_bytes());
         let trimmed_name = input.name.trim().to_owned();
-        self.db
-            .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
-                let row: Option<(i64, Option<String>)> = schema::pairings::table
-                    .filter(schema::pairings::hash.eq(&invite))
-                    .select((schema::pairings::expires, schema::pairings::vault))
-                    .first(tx)
-                    .optional()?;
-                let Some((expires, assigned)) = row else {
-                    return Err("invitation unavailable".into());
-                };
-                if let Some(id) = assigned {
-                    let valid: bool = diesel::select(exists(
-                        schema::vaults::table
-                            .filter(schema::vaults::id.eq(&id))
-                            .filter(schema::vaults::token_hash.eq(&token_hash))
-                            .filter(schema::vaults::revoked.eq(0)),
-                    ))
-                    .get_result(tx)?;
-                    if !valid {
-                        return Err("invitation already used".into());
+        with_busy_retry(|| {
+            self.db
+                .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                    let row: Option<(i64, Option<String>)> = schema::pairings::table
+                        .filter(schema::pairings::hash.eq(&invite))
+                        .select((schema::pairings::expires, schema::pairings::vault))
+                        .first(tx)
+                        .optional()?;
+                    let Some((expires, assigned)) = row else {
+                        return Err(Box::new(StoreError::InvalidInput("invitation unavailable")));
+                    };
+                    if let Some(id) = assigned {
+                        let valid: bool = diesel::select(exists(
+                            schema::vaults::table
+                                .filter(schema::vaults::id.eq(&id))
+                                .filter(schema::vaults::token_hash.eq(&token_hash))
+                                .filter(schema::vaults::revoked.eq(0)),
+                        ))
+                        .get_result(tx)?;
+                        if !valid {
+                            return Err(Box::new(StoreError::InvalidInput(
+                                "invitation already used",
+                            )));
+                        }
+                        return Ok(id);
                     }
-                    return Ok(id);
-                }
-                if expires <= now_seconds() {
-                    return Err("invitation expired".into());
-                }
-                let id = token_hash.clone();
-                diesel::insert_into(schema::vaults::table)
-                    .values((
-                        schema::vaults::id.eq(&id),
-                        schema::vaults::token_hash.eq(&token_hash),
-                    ))
-                    .execute(tx)?;
-                diesel::insert_into(schema::devices::table)
-                    .values((
-                        schema::devices::vault.eq(&id),
-                        schema::devices::name.eq(&trimmed_name),
-                    ))
-                    .execute(tx)?;
-                let device_count: i64 = schema::devices::table.select(count_star()).first(tx)?;
-                if device_count == 1 {
+                    if expires <= now_seconds() {
+                        return Err(Box::new(StoreError::InvalidInput("invitation expired")));
+                    }
+                    let active_devices: i64 = schema::vaults::table
+                        .filter(schema::vaults::revoked.eq(0))
+                        .select(count_star())
+                        .first(tx)?;
+                    if active_devices >= MAX_ACTIVE_DEVICES_PER_HUB {
+                        return Err(Box::new(StoreError::CapacityReached(
+                            "paired device limit reached",
+                        )));
+                    }
+                    let id = token_hash.clone();
+                    diesel::insert_into(schema::vaults::table)
+                        .values((
+                            schema::vaults::id.eq(&id),
+                            schema::vaults::token_hash.eq(&token_hash),
+                        ))
+                        .execute(tx)?;
+                    diesel::insert_into(schema::devices::table)
+                        .values((
+                            schema::devices::vault.eq(&id),
+                            schema::devices::name.eq(&trimmed_name),
+                        ))
+                        .execute(tx)?;
+                    let device_count: i64 =
+                        schema::devices::table.select(count_star()).first(tx)?;
+                    if device_count == 1 {
+                        diesel::update(
+                            schema::hub_network::table
+                                .filter(schema::hub_network::singleton.eq(1))
+                                .filter(schema::hub_network::theme_vault.is_null()),
+                        )
+                        .set(schema::hub_network::theme_vault.eq(Some(&id)))
+                        .execute(tx)?;
+                    }
                     diesel::update(
-                        schema::hub_network::table
-                            .filter(schema::hub_network::singleton.eq(1))
-                            .filter(schema::hub_network::theme_vault.is_null()),
+                        schema::pairings::table.filter(schema::pairings::hash.eq(&invite)),
                     )
-                    .set(schema::hub_network::theme_vault.eq(Some(&id)))
-                    .execute(tx)?;
-                }
-                diesel::update(schema::pairings::table.filter(schema::pairings::hash.eq(&invite)))
                     .set(schema::pairings::vault.eq(Some(&id)))
                     .execute(tx)?;
-                Ok(id)
-            })
+                    Ok(id)
+                })
+        })
     }
 
     pub fn devices(&mut self) -> Result<serde_json::Value> {
