@@ -41,6 +41,76 @@ pub use homeberry_sync_relay::presence::PresenceHub;
 const MAX_WS_CLIENTS: usize = 256;
 const MAX_WS_CHANNELS: usize = 256;
 const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
+const BODY_REPEAT_WINDOW: Duration = Duration::from_secs(300);
+const BODY_REPEAT_MAX_HITS: usize = 4;
+const BODY_REPEAT_MAX_ENTRIES: usize = 512;
+
+/// Circuit breaker preventing a stuck or misbehaving client from repeatedly downloading the
+/// exact same immutable relay ciphertext digest over and over and exhausting cloud egress.
+#[derive(Default)]
+pub struct BodyDownloadGuard {
+    hits: Mutex<HashMap<(String, String, String), Vec<std::time::Instant>>>,
+}
+
+impl BodyDownloadGuard {
+    pub fn check_and_record(
+        &self,
+        vault: &str,
+        channel: &str,
+        digest_hex: &str,
+    ) -> std::result::Result<(), u64> {
+        let now = std::time::Instant::now();
+        let Ok(mut map) = self.hits.lock() else {
+            return Ok(());
+        };
+        if map.len() >= BODY_REPEAT_MAX_ENTRIES {
+            map.retain(|_, times| {
+                times.retain(|t| now.saturating_duration_since(*t) < BODY_REPEAT_WINDOW);
+                !times.is_empty()
+            });
+            if map.len() >= BODY_REPEAT_MAX_ENTRIES {
+                map.clear();
+            }
+        }
+        let key = (
+            vault.to_owned(),
+            channel.to_ascii_lowercase(),
+            digest_hex.to_ascii_lowercase(),
+        );
+        let entry = map.entry(key).or_default();
+        entry.retain(|t| now.saturating_duration_since(*t) < BODY_REPEAT_WINDOW);
+        if entry.len() >= BODY_REPEAT_MAX_HITS {
+            let oldest = entry[0];
+            let elapsed = now.saturating_duration_since(oldest);
+            let remaining = BODY_REPEAT_WINDOW
+                .saturating_sub(elapsed)
+                .as_secs()
+                .clamp(15, 60);
+            return Err(remaining);
+        }
+        entry.push(now);
+        Ok(())
+    }
+}
+
+fn etag_matches(if_none_match: Option<&str>, digest_hex: &str) -> bool {
+    let Some(raw) = if_none_match else {
+        return false;
+    };
+    raw.split(',').any(|candidate| {
+        let trimmed = candidate.trim();
+        let without_weak = trimmed
+            .strip_prefix("W/")
+            .or_else(|| trimmed.strip_prefix("w/"))
+            .unwrap_or(trimmed)
+            .trim();
+        let unquoted = without_weak
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(without_weak);
+        unquoted.eq_ignore_ascii_case(digest_hex)
+    })
+}
 
 #[derive(Clone, Debug)]
 enum RelayEventKind {
@@ -380,6 +450,7 @@ pub struct Gateway {
     pub sessions: Arc<admin_auth::AdminSessions>,
     pub presence: Arc<Mutex<PresenceHub>>,
     pub relay_bus: Arc<RelayEventBus>,
+    pub body_guard: Arc<BodyDownloadGuard>,
     pub relay_connector: Arc<crate::relay_connector::RelayConnectorManager>,
 }
 
@@ -1377,6 +1448,11 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         return response;
     }
     let relay = path.starts_with("/v1/relay/");
+    let if_none_match = request
+        .headers()
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
     let relay_capability = request
         .headers()
         .get("X-Prism-Relay-Capability")
@@ -1640,13 +1716,55 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                     service.gateway.relay_bus.notify(channel);
                     Ok(axum::Json(head).into_response())
                 }
-                ("GET", [_, "body"]) => Ok(
+                ("GET", [_, "body"]) => {
+                    let head = store.relay_head(&vault, channel, &relay_capability)?;
+                    if head.revoked || !head.available || head.id.is_empty() {
+                        return Ok(error(StatusCode::NOT_FOUND, "relay snapshot unavailable"));
+                    }
+                    let etag_value = format!("\"{}\"", head.id);
+                    if etag_matches(if_none_match.as_deref(), &head.id) {
+                        let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                        if let Ok(val) = header::HeaderValue::from_str(&etag_value) {
+                            resp.headers_mut().insert(header::ETAG, val);
+                        }
+                        return Ok(resp);
+                    }
+                    if let Err(retry_after) =
+                        gateway.body_guard.check_and_record(&vault, channel, &head.id)
+                    {
+                        gateway.events.record(
+                            "warn",
+                            "relay",
+                            format!(
+                                "Rate-limited repeated relay body fetch ({} bytes) for {}s",
+                                head.bytes, retry_after
+                            ),
+                        );
+                        let mut resp = error(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "Repeated download of unchanged relay snapshot rate-limited; retry later.",
+                        );
+                        if let Ok(val) = header::HeaderValue::from_str(&retry_after.to_string()) {
+                            resp.headers_mut().insert(header::RETRY_AFTER, val);
+                        }
+                        if let Ok(val) = header::HeaderValue::from_str(&etag_value) {
+                            resp.headers_mut().insert(header::ETAG, val);
+                        }
+                        return Ok(resp);
+                    }
                     match store.relay_body(&vault, channel, &relay_capability)? {
-                        Some(data) => ([(header::CONTENT_TYPE, "application/octet-stream")], data)
-                            .into_response(),
-                        None => error(StatusCode::NOT_FOUND, "relay snapshot unavailable"),
-                    },
-                ),
+                        Some(data) => {
+                            let mut resp =
+                                ([(header::CONTENT_TYPE, "application/octet-stream")], data)
+                                    .into_response();
+                            if let Ok(val) = header::HeaderValue::from_str(&etag_value) {
+                                resp.headers_mut().insert(header::ETAG, val);
+                            }
+                            Ok(resp)
+                        }
+                        None => Ok(error(StatusCode::NOT_FOUND, "relay snapshot unavailable")),
+                    }
+                }
                 ("POST", [_, "ack"]) => {
                     #[derive(Deserialize)]
                     #[serde(deny_unknown_fields)]
@@ -1863,12 +1981,26 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                 if id.len() != 64 || !id.bytes().all(|c| c.is_ascii_hexdigit()) {
                     return Ok(error(StatusCode::NOT_FOUND, "not found"));
                 }
+                let etag_value = format!("\"{id}\"");
+                if etag_matches(if_none_match.as_deref(), id) {
+                    let mut resp = StatusCode::NOT_MODIFIED.into_response();
+                    if let Ok(val) = header::HeaderValue::from_str(&etag_value) {
+                        resp.headers_mut().insert(header::ETAG, val);
+                    }
+                    return Ok(resp);
+                }
                 Ok(match store.get(&vault, id)? {
-                    Some(data) => (
-                        [(header::CONTENT_TYPE, "application/octet-stream")],
-                        Body::from(data),
-                    )
-                        .into_response(),
+                    Some(data) => {
+                        let mut resp = (
+                            [(header::CONTENT_TYPE, "application/octet-stream")],
+                            Body::from(data),
+                        )
+                            .into_response();
+                        if let Ok(val) = header::HeaderValue::from_str(&etag_value) {
+                            resp.headers_mut().insert(header::ETAG, val);
+                        }
+                        resp
+                    }
                     None => error(StatusCode::NOT_FOUND, "not found"),
                 })
             }
@@ -1922,6 +2054,7 @@ pub fn start(directory: &Path, address: &str, events: crate::events::EventLog) -
         sessions: Arc::new(admin_auth::AdminSessions::default()),
         presence: Arc::new(Mutex::new(PresenceHub::default())),
         relay_bus: Arc::new(RelayEventBus::default()),
+        body_guard: Arc::new(BodyDownloadGuard::default()),
         relay_connector: crate::relay_connector::RelayConnectorManager::new(directory),
     };
     let copy = gateway.clone();
@@ -2043,6 +2176,7 @@ mod tests {
                 sessions: Arc::new(admin_auth::AdminSessions::default()),
                 presence: Arc::new(Mutex::new(PresenceHub::default())),
                 relay_bus: Arc::new(RelayEventBus::default()),
+                body_guard: Arc::new(BodyDownloadGuard::default()),
                 relay_connector: crate::relay_connector::RelayConnectorManager::new(dir.path()),
             },
         };
@@ -2594,5 +2728,122 @@ mod tests {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn relay_body_etag_not_modified_and_repeat_download_circuit_breaker() {
+        let (dir, service) = test_service();
+        let mut store = Store::open(dir.path()).unwrap();
+        let (secret, _) = store.create_pairing().unwrap();
+        let token = "c".repeat(64);
+        let _vault = store
+            .pair(PairRequest {
+                invitation: secret,
+                token: token.clone(),
+                name: "Test Mac".into(),
+            })
+            .unwrap();
+        drop(store);
+
+        let capability = "1".repeat(64);
+        let channel = digest(capability.as_bytes());
+        let relay_path = format!("/v1/relay/{channel}");
+        let body_path = format!("/v1/relay/{channel}/body");
+
+        // Build valid PRSMRL01 envelope for sequence 1 (>= 44 bytes)
+        let mut env1 = Vec::new();
+        env1.extend_from_slice(b"PRSMRL01");
+        env1.extend_from_slice(&1u64.to_be_bytes());
+        env1.extend_from_slice(&[0xAB; 64]);
+        let digest1 = digest(&env1);
+
+        let put_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(&relay_path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("X-Prism-Relay-Capability", &capability)
+            .header("X-Prism-Relay-Sequence", "1")
+            .body(Body::from(env1.clone()))
+            .unwrap();
+        let put_res = handle(State(service.clone()), put_req).await;
+        assert_eq!(put_res.status(), StatusCode::OK);
+
+        // If-None-Match matching current digest returns 304 Not Modified without consuming budget
+        for _ in 0..6 {
+            let req = Request::builder()
+                .method(axum::http::Method::GET)
+                .uri(&body_path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("X-Prism-Relay-Capability", &capability)
+                .header(header::IF_NONE_MATCH, format!("\"{digest1}\""))
+                .body(Body::empty())
+                .unwrap();
+            let res = handle(State(service.clone()), req).await;
+            assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(
+                res.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+                Some(format!("\"{digest1}\"").as_str())
+            );
+            let bytes = to_bytes(res.into_body(), 1024).await.unwrap();
+            assert!(bytes.is_empty());
+        }
+
+        // First 4 full downloads succeed with 200 + ETag
+        for _ in 0..BODY_REPEAT_MAX_HITS {
+            let req = Request::builder()
+                .method(axum::http::Method::GET)
+                .uri(&body_path)
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header("X-Prism-Relay-Capability", &capability)
+                .body(Body::empty())
+                .unwrap();
+            let res = handle(State(service.clone()), req).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                res.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+                Some(format!("\"{digest1}\"").as_str())
+            );
+            let bytes = to_bytes(res.into_body(), 1024).await.unwrap();
+            assert_eq!(bytes.as_ref(), env1.as_slice());
+        }
+
+        // 5th consecutive download of the exact same digest trips the circuit breaker (429 + Retry-After)
+        let blocked_req = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri(&body_path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("X-Prism-Relay-Capability", &capability)
+            .body(Body::empty())
+            .unwrap();
+        let blocked_res = handle(State(service.clone()), blocked_req).await;
+        assert_eq!(blocked_res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(blocked_res.headers().contains_key(header::RETRY_AFTER));
+
+        // Uploading a newer snapshot (sequence 2, new digest) immediately allows download again
+        let mut env2 = Vec::new();
+        env2.extend_from_slice(b"PRSMRL01");
+        env2.extend_from_slice(&2u64.to_be_bytes());
+        env2.extend_from_slice(&[0xCD; 64]);
+        let put2 = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(&relay_path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("X-Prism-Relay-Capability", &capability)
+            .header("X-Prism-Relay-Sequence", "2")
+            .body(Body::from(env2.clone()))
+            .unwrap();
+        assert_eq!(handle(State(service.clone()), put2).await.status(), StatusCode::OK);
+
+        let fresh_req = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri(&body_path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("X-Prism-Relay-Capability", &capability)
+            .body(Body::empty())
+            .unwrap();
+        let fresh_res = handle(State(service.clone()), fresh_req).await;
+        assert_eq!(fresh_res.status(), StatusCode::OK);
+        let bytes2 = to_bytes(fresh_res.into_body(), 1024).await.unwrap();
+        assert_eq!(bytes2.as_ref(), env2.as_slice());
     }
 }

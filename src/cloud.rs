@@ -498,7 +498,7 @@ impl CloudState {
         let endpoint = format!("{}/t/{tenant_id}", self.config.public_url);
         let service = crate::gateway::Service {
             directory: dir.clone(),
-            slots: Arc::new(Semaphore::new(32)),
+            slots: Arc::new(Semaphore::new(16)),
             gateway: crate::gateway::Gateway {
                 endpoint,
                 fingerprint: tenant_id.to_owned(),
@@ -508,6 +508,7 @@ impl CloudState {
                 sessions: Arc::new(admin_auth::AdminSessions::default()),
                 presence: Arc::new(Mutex::new(crate::gateway::PresenceHub::default())),
                 relay_bus: Arc::new(crate::gateway::RelayEventBus::default()),
+                body_guard: Arc::new(crate::gateway::BodyDownloadGuard::default()),
                 relay_connector: crate::relay_connector::RelayConnectorManager::new(&dir),
             },
         };
@@ -2864,6 +2865,8 @@ pub fn cloud_router(state: CloudState) -> Router {
 pub fn run_serve_cloud() -> Result<()> {
     let config = CloudConfig::from_env()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(8)
         .enable_all()
         .build()?;
     runtime.block_on(async move {

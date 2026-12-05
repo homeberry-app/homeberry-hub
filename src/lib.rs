@@ -106,7 +106,9 @@ impl Store {
         let mut db = SqliteConnection::establish(path_str)?;
         db.batch_execute(
             "PRAGMA busy_timeout = 5000;
-             PRAGMA foreign_keys = ON;",
+             PRAGMA foreign_keys = ON;
+             PRAGMA cache_size = -1024;
+             PRAGMA temp_store = FILE;",
         )?;
         let version: i64 = diesel::sql_query("PRAGMA user_version")
             .get_result::<PragmaVersion>(&mut db)?
