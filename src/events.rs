@@ -87,6 +87,8 @@ pub fn route_category(path: &str) -> &'static str {
         "appearance"
     } else if path == "/v1/remote-access" {
         "remote-access"
+    } else if path.starts_with("/v1/manage/") || path == "/v1/hub-name" {
+        "manage"
     } else {
         "other"
     }

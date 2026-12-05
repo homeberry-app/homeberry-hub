@@ -1392,10 +1392,19 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
     let enrollment_admin = (method == axum::http::Method::GET && path == "/v1/enroll/requests")
         || (method == axum::http::Method::POST
             && (path == "/v1/enroll/approve" || path == "/v1/enroll/reject"));
+    let manage_route = (method == axum::http::Method::GET && path == "/v1/manage/overview")
+        || (method == axum::http::Method::POST
+            && (path == "/v1/manage/pairing"
+                || path == "/v1/manage/backups-enabled"
+                || (path.starts_with("/v1/manage/devices/")
+                    && (path.ends_with("/rename") || path.ends_with("/revoke")))));
+    let hub_name_route = method == axum::http::Method::POST && path == "/v1/hub-name";
     if !pairing
         && !remote_access
         && !relay
         && !enrollment_admin
+        && !manage_route
+        && !hub_name_route
         && !((method == axum::http::Method::GET || method == axum::http::Method::POST)
             && (path == "/v1/backups" || path.starts_with("/v1/backups/")))
         && !(method == axum::http::Method::POST && path == "/v1/appearance")
@@ -1454,7 +1463,13 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
     };
     let limit = if relay {
         homeberry_hub::MAX_RELAY_BYTES
-    } else if remote_access || pairing || enrollment_admin || path == "/v1/appearance" {
+    } else if remote_access
+        || pairing
+        || enrollment_admin
+        || manage_route
+        || hub_name_route
+        || path == "/v1/appearance"
+    {
         4096
     } else {
         MAX_ARCHIVE
@@ -1553,6 +1568,7 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         .into_response();
     }
     let directory = service.directory;
+    let gateway = service.gateway.clone();
     let result = tokio::task::spawn_blocking(move || -> Result<Response> {
         let mut store = Store::open(&directory)?;
         if !store.network_enabled()? {
@@ -1716,6 +1732,99 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                 serde_json::json!({"snapshots":store.list(&vault)?,"hub_name":store.config()?.name}),
             )
             .into_response()),
+            ("GET", "/v1/manage/overview") => {
+                let mut status = store.admin_status()?;
+                status["current_vault"] = serde_json::Value::String(vault.clone());
+                status["remote_access"] = serde_json::to_value(
+                    crate::remote_access::status_with_relay(
+                        &directory,
+                        Some(gateway.relay_connector.status()),
+                    ),
+                )?;
+                let recent: Vec<_> = gateway
+                    .events
+                    .recent()
+                    .into_iter()
+                    .take(40)
+                    .collect();
+                status["events"] = serde_json::to_value(recent)?;
+                Ok(axum::Json(status).into_response())
+            }
+            ("POST", "/v1/manage/pairing") => {
+                let (secret, expires) = store.create_pairing()?;
+                let code = format!(
+                    "homeberry-hub:v1|{}|{}|{}|{}",
+                    gateway.endpoint, gateway.fingerprint, secret, expires
+                );
+                gateway
+                    .events
+                    .record("info", "pair", "Pairing code generated from paired device");
+                Ok(axum::Json(serde_json::json!({
+                    "code": code,
+                    "expires": expires,
+                }))
+                .into_response())
+            }
+            ("POST", "/v1/manage/backups-enabled") => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct BackupsEnabledUpdate {
+                    accepting_backups: bool,
+                }
+                let update: BackupsEnabledUpdate = serde_json::from_slice(&bytes)?;
+                let mut cfg = store.config()?;
+                cfg.accepting_backups = update.accepting_backups;
+                store.configure(cfg)?;
+                gateway.events.record(
+                    "info",
+                    "manage",
+                    if update.accepting_backups {
+                        "Automatic backups resumed from paired device"
+                    } else {
+                        "Automatic backups paused from paired device"
+                    },
+                );
+                Ok(axum::Json(serde_json::json!({
+                    "accepting_backups": store.config()?.accepting_backups,
+                }))
+                .into_response())
+            }
+            ("POST", p) if p.starts_with("/v1/manage/devices/") && p.ends_with("/rename") => {
+                let id = &p[19..p.len() - 7];
+                if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Ok(error(StatusCode::NOT_FOUND, "not found"));
+                }
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct DeviceRename {
+                    name: String,
+                }
+                let update: DeviceRename = serde_json::from_slice(&bytes)?;
+                store.rename_device(id, &update.name)?;
+                gateway
+                    .events
+                    .record("info", "manage", "Paired device renamed");
+                Ok(axum::Json(serde_json::json!({"ok": true})).into_response())
+            }
+            ("POST", p) if p.starts_with("/v1/manage/devices/") && p.ends_with("/revoke") => {
+                let id = &p[19..p.len() - 7];
+                if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Ok(error(StatusCode::NOT_FOUND, "not found"));
+                }
+                if id == vault {
+                    return Ok(error(
+                        StatusCode::BAD_REQUEST,
+                        "Cannot revoke the current device. Use Remove This Hub instead.",
+                    ));
+                }
+                if !store.revoke(id)? {
+                    return Ok(error(StatusCode::NOT_FOUND, "device not found"));
+                }
+                gateway
+                    .events
+                    .record("warn", "manage", "Device access revoked from paired device");
+                Ok(axum::Json(serde_json::json!({"ok": true})).into_response())
+            }
             ("POST", "/v1/hub-name") => {
                 #[derive(serde::Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -2261,5 +2370,109 @@ mod tests {
         assert_eq!(ipad_reply["changed"][0], channel);
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn native_manage_endpoints_roundtrip_and_block_self_revoke() {
+        let (dir, service) = test_service();
+        let mut store = Store::open(dir.path()).unwrap();
+
+        let (secret1, _) = store.create_pairing().unwrap();
+        let token1 = "a".repeat(64);
+        let vault1 = store
+            .pair(PairRequest {
+                invitation: secret1,
+                token: token1.clone(),
+                name: "Matt iPhone".into(),
+            })
+            .unwrap();
+        let (secret2, _) = store.create_pairing().unwrap();
+        let token2 = "b".repeat(64);
+        let vault2 = store
+            .pair(PairRequest {
+                invitation: secret2,
+                token: token2.clone(),
+                name: "Old iPad".into(),
+            })
+            .unwrap();
+        drop(store);
+
+        let call = |method: axum::http::Method, path: &str, body: Vec<u8>| {
+            let svc = service.clone();
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {token1}"))
+                .body(Body::from(body))
+                .unwrap();
+            async move {
+                let res = handle(State(svc), req).await;
+                let status = res.status();
+                let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                (status, json)
+            }
+        };
+
+        // 1. Overview returns current_vault, devices, config, events
+        let (st, ov) = call(axum::http::Method::GET, "/v1/manage/overview", vec![]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ov["current_vault"], vault1);
+        assert_eq!(ov["devices"].as_array().unwrap().len(), 2);
+
+        // 2. Hub rename works
+        let (st, renamed) = call(
+            axum::http::Method::POST,
+            "/v1/hub-name",
+            serde_json::to_vec(&serde_json::json!({"name": "Home Vulcan"})).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(renamed["hub_name"], "Home Vulcan");
+
+        // 3. Pause and resume backups
+        let (st, paused) = call(
+            axum::http::Method::POST,
+            "/v1/manage/backups-enabled",
+            serde_json::to_vec(&serde_json::json!({"accepting_backups": false})).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(paused["accepting_backups"], false);
+
+        // 4. Generate pairing code natively
+        let (st, pair) = call(axum::http::Method::POST, "/v1/manage/pairing", vec![]).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(pair["code"]
+            .as_str()
+            .unwrap()
+            .starts_with("homeberry-hub:v1|"));
+
+        // 5. Rename another device
+        let (st, _) = call(
+            axum::http::Method::POST,
+            &format!("/v1/manage/devices/{vault2}/rename"),
+            serde_json::to_vec(&serde_json::json!({"name": "Kitchen iPad"})).unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // 6. Self-revoke is rejected
+        let (st, _) = call(
+            axum::http::Method::POST,
+            &format!("/v1/manage/devices/{vault1}/revoke"),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 7. Revoking another device succeeds
+        let (st, _) = call(
+            axum::http::Method::POST,
+            &format!("/v1/manage/devices/{vault2}/revoke"),
+            vec![],
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
     }
 }

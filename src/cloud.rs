@@ -2680,7 +2680,9 @@ async fn handle_tenant_route(
         || (!matches!(*request.method(), Method::GET | Method::HEAD)
             && (inner_path == "/v1/backups"
                 || inner_path.starts_with("/v1/backups/")
-                || inner_path.starts_with("/v1/relay/")));
+                || inner_path.starts_with("/v1/relay/")
+                || inner_path.starts_with("/v1/manage/")
+                || inner_path == "/v1/hub-name"));
 
     if is_write_or_stream {
         let state_clone = state.clone();
