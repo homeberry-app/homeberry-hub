@@ -116,6 +116,7 @@ fn etag_matches(if_none_match: Option<&str>, digest_hex: &str) -> bool {
 enum RelayEventKind {
     ChannelUpdated { generation: u64 },
     Published { sender_id: u64, payload: String },
+    HubPaused { paused: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +190,13 @@ impl RelayEventBus {
         });
     }
 
+    pub fn notify_paused(&self, paused: bool) {
+        let _ = self.tx.send(RelayNotice {
+            channel: String::new(),
+            kind: RelayEventKind::HubPaused { paused },
+        });
+    }
+
     fn changed_since(&self, channels: &[String], since: u64) -> Vec<String> {
         let Ok(map) = self.recent.lock() else {
             return Vec::new();
@@ -229,7 +237,7 @@ async fn handle_stream_upgrade(service: Service, request: Request) -> Response {
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::to_owned);
     let directory = service.directory.clone();
-    let authorized = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+    let authorized = tokio::task::spawn_blocking(move || -> Result<Option<(String, bool)>> {
         let mut store = Store::open(&directory)?;
         if !store.network_enabled()? {
             return Err("local connections are disabled".into());
@@ -240,11 +248,15 @@ async fn handle_stream_upgrade(service: Service, request: Request) -> Response {
         if !store.vault_active(&vault)? {
             return Ok(None);
         }
-        Ok(Some(vault))
+        let paused = store.is_paused()?;
+        Ok(Some((vault, paused)))
     })
     .await;
     let vault_id = match authorized {
-        Ok(Ok(Some(v))) => v,
+        Ok(Ok(Some((_v, true)))) => {
+            return hub_paused_response();
+        }
+        Ok(Ok(Some((v, false)))) => v,
         Ok(Ok(None)) | Ok(Err(_)) => {
             service
                 .gateway
@@ -377,6 +389,18 @@ async fn handle_stream_socket(
             event = rx.recv() => {
                 match event {
                     Ok(notice) => {
+                        if let RelayEventKind::HubPaused { paused } = notice.kind {
+                            let msg = serde_json::json!({
+                                "type": "hub_paused",
+                                "paused": paused,
+                            });
+                            let _ = socket.send(Message::Text(msg.to_string().into())).await;
+                            if paused {
+                                let _ = socket.send(Message::Close(None)).await;
+                                break;
+                            }
+                            continue;
+                        }
                         if !subscribed.contains(&notice.channel) {
                             continue;
                         }
@@ -396,6 +420,7 @@ async fn handle_stream_socket(
                                     "payload": payload,
                                 })
                             }
+                            RelayEventKind::HubPaused { .. } => unreachable!(),
                         };
                         if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
                             break;
@@ -424,6 +449,7 @@ async fn handle_stream_socket(
                         };
                         store.network_enabled().unwrap_or(false)
                             && store.vault_active(&vault).unwrap_or(false)
+                            && !store.is_paused().unwrap_or(false)
                     })
                     .await
                     .unwrap_or(false);
@@ -507,6 +533,18 @@ pub(crate) struct Service {
 }
 fn error(status: StatusCode, message: &str) -> Response {
     (status, axum::Json(serde_json::json!({"error": message}))).into_response()
+}
+
+fn hub_paused_response() -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        axum::Json(serde_json::json!({
+            "error": "This Hub is paused.",
+            "code": "hub_paused",
+            "paused": true
+        })),
+    )
+        .into_response()
 }
 
 fn header_eq_single(headers: &axum::http::HeaderMap, name: &str, expected: &str) -> bool {
@@ -1474,6 +1512,7 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         || (method == axum::http::Method::POST
             && (path == "/v1/manage/pairing"
                 || path == "/v1/manage/backups-enabled"
+                || path == "/v1/manage/paused"
                 || (path.starts_with("/v1/manage/devices/")
                     && (path.ends_with("/rename") || path.ends_with("/revoke")))));
     let hub_name_route = method == axum::http::Method::POST && path == "/v1/hub-name";
@@ -1500,21 +1539,22 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::to_owned);
     let directory = service.directory.clone();
-    let authorized = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+    let authorized = tokio::task::spawn_blocking(move || -> Result<(Option<String>, bool)> {
         let mut store = Store::open(&directory)?;
         if !store.network_enabled()? {
             return Err("local connections are disabled".into());
         }
+        let paused = store.is_paused()?;
         if pairing {
-            Ok(None)
+            Ok((None, paused))
         } else {
-            store.authorize(token.as_deref().unwrap_or(""))
+            Ok((store.authorize(token.as_deref().unwrap_or(""))?, paused))
         }
     })
     .await;
-    let vault = match authorized {
-        Ok(Ok(v)) if pairing || v.is_some() => v,
-        Ok(Ok(None)) => {
+    let (vault, hub_is_paused) = match authorized {
+        Ok(Ok((v, p))) if pairing || v.is_some() => (v, p),
+        Ok(Ok((None, _))) => {
             service.gateway.events.record(
                 "warn",
                 "auth",
@@ -1571,6 +1611,9 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         _ => return error(StatusCode::BAD_REQUEST, "incomplete or oversized request"),
     };
     if method == axum::http::Method::POST && path == "/v1/relay/wait" {
+        if hub_is_paused {
+            return hub_paused_response();
+        }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct WaitRequest {
@@ -1626,6 +1669,9 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Ok(notice)) => {
+                    if matches!(notice.kind, RelayEventKind::HubPaused { paused: true }) {
+                        return hub_paused_response();
+                    }
                     if matches!(notice.kind, RelayEventKind::ChannelUpdated { .. })
                         && normalized_channels.contains(&notice.channel)
                     {
@@ -1668,6 +1714,16 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         // Authorization is rechecked at storage mutations; revocation must also gate reads.
         if !store.vault_active(&vault)? {
             return Ok(error(StatusCode::UNAUTHORIZED, "device access revoked"));
+        }
+        let paused = store.is_paused()?;
+        let allowed_while_paused = (method == axum::http::Method::POST
+            && path == "/v1/manage/paused")
+            || (method == axum::http::Method::GET
+                && (path == "/v1/backups"
+                    || path.starts_with("/v1/backups/")
+                    || path == "/v1/manage/overview"));
+        if paused && !allowed_while_paused {
+            return Ok(hub_paused_response());
         }
         if remote_access {
             let direct_endpoint = crate::remote_access::resolve_direct_endpoint(&directory);
@@ -1857,7 +1913,11 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
             )
             .into_response()),
             ("GET", "/v1/backups") => Ok(axum::Json(
-                serde_json::json!({"snapshots":store.list(&vault)?,"hub_name":store.config()?.name}),
+                serde_json::json!({
+                    "snapshots": store.list(&vault)?,
+                    "hub_name": store.config()?.name,
+                    "paused": paused,
+                }),
             )
             .into_response()),
             ("GET", "/v1/manage/overview") => {
@@ -1899,6 +1959,26 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                     "expires": expires,
                 }))
                 .into_response())
+            }
+            ("POST", "/v1/manage/paused") => {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct HubPausedUpdate {
+                    paused: bool,
+                }
+                let update: HubPausedUpdate = serde_json::from_slice(&bytes)?;
+                let next = store.set_paused(update.paused)?;
+                gateway.relay_bus.notify_paused(next);
+                gateway.events.record(
+                    "info",
+                    "manage",
+                    if next {
+                        "Hub paused for all devices"
+                    } else {
+                        "Hub resumed for all devices"
+                    },
+                );
+                Ok(axum::Json(serde_json::json!({ "paused": next })).into_response())
             }
             ("POST", "/v1/manage/backups-enabled") => {
                 #[derive(serde::Deserialize)]
@@ -2845,5 +2925,105 @@ mod tests {
         assert_eq!(fresh_res.status(), StatusCode::OK);
         let bytes2 = to_bytes(fresh_res.into_body(), 1024).await.unwrap();
         assert_eq!(bytes2.as_ref(), env2.as_slice());
+    }
+
+    #[tokio::test]
+    async fn hub_pause_blocks_sync_broadcasts_event_and_resumes_cleanly() {
+        let (dir, service) = test_service();
+        let mut store = Store::open(dir.path()).unwrap();
+        let (secret, _) = store.create_pairing().unwrap();
+        let token = "d".repeat(64);
+        let _vault = store
+            .pair(PairRequest {
+                invitation: secret,
+                token: token.clone(),
+                name: "Owner iPhone".into(),
+            })
+            .unwrap();
+        drop(store);
+
+        let mut bus_rx = service.gateway.relay_bus.subscribe();
+        let capability = "2".repeat(64);
+        let channel = digest(capability.as_bytes());
+        let relay_path = format!("/v1/relay/{channel}");
+
+        // Pause the Hub via POST /v1/manage/paused
+        let pause_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/v1/manage/paused")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(r#"{"paused":true}"#))
+            .unwrap();
+        let pause_res = handle(State(service.clone()), pause_req).await;
+        assert_eq!(pause_res.status(), StatusCode::OK);
+        let pause_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(pause_res.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(pause_body["paused"], true);
+
+        // Connected subscribers receive HubPaused broadcast immediately
+        let notice = bus_rx.try_recv().expect("expected HubPaused broadcast");
+        assert!(matches!(
+            notice.kind,
+            RelayEventKind::HubPaused { paused: true }
+        ));
+
+        // GET /v1/backups remains readable and reports paused: true
+        let backups_req = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/v1/backups")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let backups_res = handle(State(service.clone()), backups_req).await;
+        assert_eq!(backups_res.status(), StatusCode::OK);
+        let backups_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(backups_res.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(backups_body["paused"], true);
+
+        // Relay routes and stream upgrade return 503 with code=hub_paused
+        let relay_req = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri(&relay_path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("X-Prism-Relay-Capability", &capability)
+            .body(Body::empty())
+            .unwrap();
+        let relay_res = handle(State(service.clone()), relay_req).await;
+        assert_eq!(relay_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let relay_err: serde_json::Value =
+            serde_json::from_slice(&to_bytes(relay_res.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(relay_err["code"], "hub_paused");
+
+        let stream_req = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/v1/stream")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let stream_res = handle_stream_upgrade(service.clone(), stream_req).await;
+        assert_eq!(stream_res.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Resume the Hub -> relay routes work again immediately
+        let resume_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/v1/manage/paused")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from(r#"{"paused":false}"#))
+            .unwrap();
+        let resume_res = handle(State(service.clone()), resume_req).await;
+        assert_eq!(resume_res.status(), StatusCode::OK);
+
+        let relay_ok = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri(&relay_path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("X-Prism-Relay-Capability", &capability)
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            handle(State(service.clone()), relay_ok).await.status(),
+            StatusCode::OK
+        );
     }
 }

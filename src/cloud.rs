@@ -2013,6 +2013,8 @@ struct UpdateHubPayload {
     name: Option<String>,
     #[serde(default)]
     accepting_backups: Option<bool>,
+    #[serde(default)]
+    paused: Option<bool>,
 }
 
 async fn handle_cloud_update_hub(
@@ -2040,7 +2042,7 @@ async fn handle_cloud_update_hub(
     let state_clone = state.clone();
     let tid = tenant_id.clone();
 
-    let res = tokio::task::spawn_blocking(move || -> Result<HubConfig> {
+    let res = tokio::task::spawn_blocking(move || -> Result<(HubConfig, bool)> {
         let mut store = Store::open(&dir)?;
         let mut cfg = store.config()?;
         if let Some(ref name) = payload.name {
@@ -2054,17 +2056,25 @@ async fn handle_cloud_update_hub(
             name: cfg.name.clone(),
             accepting_backups: cfg.accepting_backups,
         })?;
-        Ok(cfg)
+        let paused = if let Some(p) = payload.paused {
+            store.set_paused(p)?
+        } else {
+            store.is_paused()?
+        };
+        Ok((cfg, paused))
     })
     .await;
 
     match res {
-        Ok(Ok(cfg)) => {
+        Ok(Ok((cfg, paused))) => {
+            if let Some(p) = payload.paused {
+                service.gateway.relay_bus.notify_paused(p);
+            }
             service
                 .gateway
                 .events
                 .record("info", "config", format!("Updated Hub settings ({})", cfg.name));
-            Json(serde_json::json!({ "ok": true, "config": cfg })).into_response()
+            Json(serde_json::json!({ "ok": true, "config": cfg, "paused": paused })).into_response()
         }
         Ok(Err(err)) => cloud_err(StatusCode::BAD_REQUEST, err.to_string()),
         Err(_) => cloud_err(StatusCode::INTERNAL_SERVER_ERROR, "update failed"),

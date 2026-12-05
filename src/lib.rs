@@ -113,7 +113,7 @@ impl Store {
         let version: i64 = diesel::sql_query("PRAGMA user_version")
             .get_result::<PragmaVersion>(&mut db)?
             .user_version;
-        if version > 3 {
+        if version > 4 {
             return Err("unsupported Hub database version".into());
         }
         if version < 3 {
@@ -125,7 +125,7 @@ impl Store {
                 tx.batch_execute(
                     "CREATE TABLE IF NOT EXISTS vaults (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, revoked INTEGER NOT NULL DEFAULT 0) STRICT;
                      CREATE TABLE IF NOT EXISTS snapshots (vault TEXT NOT NULL REFERENCES vaults(id), id TEXT NOT NULL, body BLOB NOT NULL, stored_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), PRIMARY KEY(vault,id)) STRICT;
-                     CREATE TABLE IF NOT EXISTS hub_config (singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL, accepting_backups INTEGER NOT NULL) STRICT;
+                     CREATE TABLE IF NOT EXISTS hub_config (singleton INTEGER PRIMARY KEY CHECK(singleton=1), name TEXT NOT NULL, accepting_backups INTEGER NOT NULL, paused INTEGER NOT NULL DEFAULT 0) STRICT;
                      CREATE TABLE IF NOT EXISTS hub_network (singleton INTEGER PRIMARY KEY CHECK(singleton=1), enabled INTEGER NOT NULL, theme_vault TEXT) STRICT;
                      CREATE TABLE IF NOT EXISTS hub_claim (singleton INTEGER PRIMARY KEY CHECK(singleton=1), ticket_hash TEXT NOT NULL, expires INTEGER NOT NULL) STRICT;
                      CREATE TABLE IF NOT EXISTS pairings (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, vault TEXT) STRICT;
@@ -138,6 +138,7 @@ impl Store {
                         schema::hub_config::singleton.eq(1),
                         schema::hub_config::name.eq(brand::HUB_NAME),
                         schema::hub_config::accepting_backups.eq(1),
+                        schema::hub_config::paused.eq(0),
                     ))
                     .execute(tx)?;
                 diesel::insert_or_ignore_into(schema::hub_network::table)
@@ -146,7 +147,16 @@ impl Store {
                         schema::hub_network::enabled.eq(0),
                     ))
                     .execute(tx)?;
-                tx.batch_execute("PRAGMA user_version = 3;")?;
+                tx.batch_execute("PRAGMA user_version = 4;")?;
+                Ok(())
+            })?;
+        } else if version == 3 {
+            db.batch_execute("PRAGMA synchronous = NORMAL;")?;
+            db.immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                tx.batch_execute(
+                    "ALTER TABLE hub_config ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
+                     PRAGMA user_version = 4;",
+                )?;
                 Ok(())
             })?;
         } else {
@@ -183,6 +193,23 @@ impl Store {
             ))
             .execute(&mut self.db)?;
         Ok(())
+    }
+
+    pub fn is_paused(&mut self) -> Result<bool> {
+        use schema::hub_config::dsl::*;
+        let val: i32 = hub_config
+            .filter(singleton.eq(1))
+            .select(paused)
+            .first(&mut self.db)?;
+        Ok(val != 0)
+    }
+
+    pub fn set_paused(&mut self, value: bool) -> Result<bool> {
+        use schema::hub_config::dsl::*;
+        diesel::update(hub_config.filter(singleton.eq(1)))
+            .set(paused.eq(i32::from(value)))
+            .execute(&mut self.db)?;
+        Ok(value)
     }
 
     pub fn has_admin_password(&mut self) -> Result<bool> {
@@ -256,8 +283,10 @@ impl Store {
         .get_result::<TotalBytes>(&mut self.db)?
         .total;
         let admin_password_set = self.has_admin_password()?;
+        let paused = self.is_paused()?;
         Ok(serde_json::json!({
             "config": self.config()?,
+            "paused": paused,
             "snapshots": count,
             "bytes": bytes,
             "last_backup": latest,

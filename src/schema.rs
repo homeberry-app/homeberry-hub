@@ -20,6 +20,7 @@ diesel::table! {
         singleton -> Integer,
         name -> Text,
         accepting_backups -> Integer,
+        paused -> Integer,
     }
 }
 
