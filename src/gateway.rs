@@ -38,8 +38,8 @@ struct Identity {
 
 pub use homeberry_sync_relay::presence::PresenceHub;
 
-const MAX_WS_CLIENTS: usize = 64;
-const MAX_WS_CHANNELS: usize = 64;
+const MAX_WS_CLIENTS: usize = 256;
+const MAX_WS_CHANNELS: usize = 256;
 const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
@@ -1515,7 +1515,7 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
             Err(_) => return error(StatusCode::BAD_REQUEST, "invalid wait request"),
         };
         if input.channels.is_empty()
-            || input.channels.len() > 64
+            || input.channels.len() > MAX_WS_CHANNELS
             || !input
                 .channels
                 .iter()
@@ -2452,6 +2452,42 @@ mod tests {
             .unwrap();
         assert_eq!(waited["changed"], true);
         assert_eq!(waited["channels"][0], channel);
+
+        // 9. Drain channel_updated from step 8, then verify application-level ping/pong
+        //    and >64 channel subscriptions up to MAX_WS_CHANNELS.
+        let step8_notice: serde_json::Value =
+            serde_json::from_str(ipad_ws.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        assert_eq!(step8_notice["type"], "channel_updated");
+
+        ipad_ws
+            .send(WsMsg::Text(r#"{"type":"ping"}"#.into()))
+            .await
+            .unwrap();
+        let pong: serde_json::Value =
+            serde_json::from_str(ipad_ws.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        assert_eq!(pong["type"], "pong");
+
+        let mut many_channels: Vec<String> = (0..100)
+            .map(|i| digest(format!("bulk-channel-{i}").as_bytes()))
+            .collect();
+        many_channels.push(channel.clone());
+        ipad_ws
+            .send(WsMsg::Text(
+                serde_json::json!({
+                    "type": "subscribe",
+                    "channels": many_channels,
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let bulk_reply: serde_json::Value =
+            serde_json::from_str(ipad_ws.next().await.unwrap().unwrap().to_text().unwrap())
+                .unwrap();
+        assert_eq!(bulk_reply["type"], "subscribed");
 
         server.abort();
     }
