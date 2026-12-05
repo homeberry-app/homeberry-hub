@@ -1707,14 +1707,18 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                 pending.reject(&decision.id);
             } else if pending.waiting(&decision.id) {
                 let (secret, expires) = store.create_discovery_pairing()?;
-                pending.approve(
-                    &decision.id,
+                let approved_code = if gateway.endpoint.contains("/t/") {
+                    format!(
+                        "homeberry-cloud:v1|{}|{}|{}",
+                        gateway.endpoint, secret, expires
+                    )
+                } else {
                     format!(
                         "homeberry-hub:v1|{}|{}|{}|{}",
-                        service.gateway.endpoint, service.gateway.fingerprint, secret, expires
-                    ),
-                    expires,
-                )?;
+                        gateway.endpoint, gateway.fingerprint, secret, expires
+                    )
+                };
+                pending.approve(&decision.id, approved_code, expires)?;
             } else {
                 return Ok(error(
                     StatusCode::NOT_FOUND,
@@ -1752,10 +1756,17 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
             }
             ("POST", "/v1/manage/pairing") => {
                 let (secret, expires) = store.create_pairing()?;
-                let code = format!(
-                    "homeberry-hub:v1|{}|{}|{}|{}",
-                    gateway.endpoint, gateway.fingerprint, secret, expires
-                );
+                let code = if gateway.endpoint.contains("/t/") {
+                    format!(
+                        "homeberry-cloud:v1|{}|{}|{}",
+                        gateway.endpoint, secret, expires
+                    )
+                } else {
+                    format!(
+                        "homeberry-hub:v1|{}|{}|{}|{}",
+                        gateway.endpoint, gateway.fingerprint, secret, expires
+                    )
+                };
                 gateway
                     .events
                     .record("info", "pair", "Pairing code generated from paired device");
