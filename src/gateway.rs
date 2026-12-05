@@ -50,7 +50,6 @@ enum RelayEventKind {
 
 #[derive(Clone, Debug)]
 struct RelayNotice {
-    vault: String,
     channel: String,
     kind: RelayEventKind,
 }
@@ -59,7 +58,7 @@ pub struct RelayEventBus {
     generation: AtomicU64,
     next_client_id: AtomicU64,
     ws_slots: Arc<Semaphore>,
-    recent: Mutex<HashMap<(String, String), u64>>,
+    recent: Mutex<HashMap<String, u64>>,
     tx: broadcast::Sender<RelayNotice>,
 }
 
@@ -93,38 +92,41 @@ impl RelayEventBus {
         self.tx.subscribe()
     }
 
-    fn notify(&self, vault: &str, channel: &str) {
+    /// Notify every subscribed device on this Hub (or cloud tenant) that a relay channel updated.
+    ///
+    /// Each paired device has its own distinct `vault_id`, while relay mailboxes are shared across
+    /// paired devices by 256-bit `SHA256(capability)` channel hash. Cloud tenant isolation is
+    /// enforced by giving each tenant its own `RelayEventBus` instance.
+    fn notify(&self, channel: &str) {
         let normalized = channel.to_ascii_lowercase();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut map) = self.recent.lock() {
             if map.len() >= 1024 {
                 map.clear();
             }
-            map.insert((vault.to_owned(), normalized.clone()), generation);
+            map.insert(normalized.clone(), generation);
         }
         let _ = self.tx.send(RelayNotice {
-            vault: vault.to_owned(),
             channel: normalized,
             kind: RelayEventKind::ChannelUpdated { generation },
         });
     }
 
-    fn publish(&self, vault: &str, channel: &str, sender_id: u64, payload: String) {
+    fn publish(&self, channel: &str, sender_id: u64, payload: String) {
         let _ = self.tx.send(RelayNotice {
-            vault: vault.to_owned(),
-            channel: channel.to_owned(),
+            channel: channel.to_ascii_lowercase(),
             kind: RelayEventKind::Published { sender_id, payload },
         });
     }
 
-    fn changed_since(&self, vault: &str, channels: &[String], since: u64) -> Vec<String> {
+    fn changed_since(&self, channels: &[String], since: u64) -> Vec<String> {
         let Ok(map) = self.recent.lock() else {
             return Vec::new();
         };
         channels
             .iter()
             .filter(|ch| {
-                map.get(&(vault.to_owned(), ch.to_ascii_lowercase()))
+                map.get(&ch.to_ascii_lowercase())
                     .is_some_and(|g| *g > since)
             })
             .cloned()
@@ -257,7 +259,7 @@ async fn handle_stream_socket(
                                 subscribed = channels.iter().map(|c| c.to_ascii_lowercase()).collect();
                                 let normalized: Vec<String> = subscribed.iter().cloned().collect();
                                 let changed = since
-                                    .map(|s| bus.changed_since(&vault_id, &normalized, s))
+                                    .map(|s| bus.changed_since(&normalized, s))
                                     .unwrap_or_default();
                                 let reply = serde_json::json!({
                                     "type": "subscribed",
@@ -283,7 +285,7 @@ async fn handle_stream_socket(
                                     )).await;
                                     continue;
                                 }
-                                bus.publish(&vault_id, &normalized, client_id, payload);
+                                bus.publish(&normalized, client_id, payload);
                             }
                             StreamClientFrame::Ping => {
                                 if socket.send(Message::Text(r#"{"type":"pong"}"#.into())).await.is_err() {
@@ -305,7 +307,7 @@ async fn handle_stream_socket(
             event = rx.recv() => {
                 match event {
                     Ok(notice) => {
-                        if notice.vault != vault_id || !subscribed.contains(&notice.channel) {
+                        if !subscribed.contains(&notice.channel) {
                             continue;
                         }
                         let msg = match notice.kind {
@@ -1505,7 +1507,7 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         fn default_wait_timeout_ms() -> u64 {
             20_000
         }
-        let Some(vault_id) = vault else {
+        let Some(_vault_id) = vault else {
             return error(StatusCode::UNAUTHORIZED, "unauthorized");
         };
         let input: WaitRequest = match serde_json::from_slice(&bytes) {
@@ -1521,11 +1523,16 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         {
             return error(StatusCode::BAD_REQUEST, "invalid relay channel list");
         }
+        let normalized_channels: Vec<String> = input
+            .channels
+            .iter()
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
         let timeout_ms = input.timeout_ms.clamp(1_000, 25_000);
         let bus = service.gateway.relay_bus.clone();
         // Subscribe BEFORE checking recent map so no notification is missed in the race window.
         let mut rx = bus.subscribe();
-        let immediate = bus.changed_since(&vault_id, &input.channels, input.since);
+        let immediate = bus.changed_since(&normalized_channels, input.since);
         if !immediate.is_empty() {
             return axum::Json(serde_json::json!({
                 "changed": true,
@@ -1543,16 +1550,15 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
                 Ok(Ok(notice)) => {
-                    if notice.vault == vault_id
-                        && matches!(notice.kind, RelayEventKind::ChannelUpdated { .. })
-                        && input.channels.contains(&notice.channel)
+                    if matches!(notice.kind, RelayEventKind::ChannelUpdated { .. })
+                        && normalized_channels.contains(&notice.channel)
                     {
                         matched.push(notice.channel);
                         break;
                     }
                 }
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
-                    matched = bus.changed_since(&vault_id, &input.channels, input.since);
+                    matched = bus.changed_since(&normalized_channels, input.since);
                     if !matched.is_empty() {
                         break;
                     }
@@ -1631,7 +1637,7 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                         relay_sequence,
                         &bytes,
                     )?;
-                    service.gateway.relay_bus.notify(&vault, channel);
+                    service.gateway.relay_bus.notify(channel);
                     Ok(axum::Json(head).into_response())
                 }
                 ("GET", [_, "body"]) => Ok(
@@ -2239,15 +2245,36 @@ mod tests {
 
         let (dir, service) = test_service();
         let mut store = Store::open(dir.path()).unwrap();
-        let (secret, _expires) = store.create_pairing().unwrap();
-        let token = random_secret().unwrap();
-        let vault_id = store
+        let (secret_mac, _) = store.create_pairing().unwrap();
+        let mac_token = random_secret().unwrap();
+        let mac_vault = store
             .pair(PairRequest {
-                invitation: secret,
-                token: token.clone(),
+                invitation: secret_mac,
+                token: mac_token.clone(),
                 name: "Mac".into(),
             })
             .unwrap();
+        let (secret_phone, _) = store.create_pairing().unwrap();
+        let phone_token = random_secret().unwrap();
+        let phone_vault = store
+            .pair(PairRequest {
+                invitation: secret_phone,
+                token: phone_token.clone(),
+                name: "iPhone".into(),
+            })
+            .unwrap();
+        let (secret_ipad, _) = store.create_pairing().unwrap();
+        let ipad_token = random_secret().unwrap();
+        let ipad_vault = store
+            .pair(PairRequest {
+                invitation: secret_ipad,
+                token: ipad_token.clone(),
+                name: "iPad".into(),
+            })
+            .unwrap();
+        assert_ne!(mac_vault, phone_vault);
+        assert_ne!(phone_vault, ipad_vault);
+        let token = mac_token.clone();
         drop(store);
 
         let app = Router::new()
@@ -2291,8 +2318,8 @@ mod tests {
             );
             tokio_tungstenite::connect_async(req)
         };
-        let (mut mac_ws, _) = connect(&token).await.unwrap();
-        let (mut phone_ws, _) = connect(&token).await.unwrap();
+        let (mut mac_ws, _) = connect(&mac_token).await.unwrap();
+        let (mut phone_ws, _) = connect(&phone_token).await.unwrap();
 
         let cap = "a".repeat(64);
         let channel = digest(cap.as_bytes());
@@ -2349,8 +2376,21 @@ mod tests {
         assert_eq!(phone_ev["channel"], channel);
         assert_eq!(phone_ev["payload"], "dGhlbWUtY2lwaGVydGV4dA==");
 
-        // 6. Durable mailbox PUT notify pushes channel_updated to subscribed clients
-        service.gateway.relay_bus.notify(&vault_id, &channel);
+        // 6. Durable mailbox PUT from iPhone pushes channel_updated to Mac (different vault_id!)
+        let mut envelope = Vec::new();
+        envelope.extend_from_slice(b"PRSMRL01");
+        envelope.extend_from_slice(&1u64.to_be_bytes());
+        envelope.extend_from_slice(&[7u8; 40]);
+        let put_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(format!("/v1/relay/{channel}"))
+            .header(header::AUTHORIZATION, format!("Bearer {phone_token}"))
+            .header("X-Prism-Relay-Capability", &cap)
+            .header("X-Prism-Relay-Sequence", "1")
+            .body(Body::from(envelope))
+            .unwrap();
+        let put_res = handle(State(service.clone()), put_req).await;
+        assert_eq!(put_res.status(), StatusCode::OK);
         let mac_upd: serde_json::Value = serde_json::from_str(
             tokio::time::timeout(Duration::from_secs(2), mac_ws.next())
                 .await
@@ -2363,10 +2403,11 @@ mod tests {
         .unwrap();
         assert_eq!(mac_upd["type"], "channel_updated");
         assert_eq!(mac_upd["channel"], channel);
-        assert!(mac_upd["generation"].as_u64().unwrap() >= 1);
+        let latest_gen = mac_upd["generation"].as_u64().unwrap();
+        assert!(latest_gen >= 1);
 
-        // 7. Reconnecting client with since=0 immediately gets changed catch-up
-        let (mut ipad_ws, _) = connect(&token).await.unwrap();
+        // 7. Reconnecting iPad (third distinct vault_id!) with since=0 immediately gets changed catch-up
+        let (mut ipad_ws, _) = connect(&ipad_token).await.unwrap();
         let catchup_sub = serde_json::json!({
             "type": "subscribe",
             "channels": [channel],
@@ -2379,6 +2420,38 @@ mod tests {
                 .unwrap();
         assert_eq!(ipad_reply["type"], "subscribed");
         assert_eq!(ipad_reply["changed"][0], channel);
+
+        // 8. Long-poll /v1/relay/wait from iPad wakes immediately when iPhone updates the channel
+        let wait_svc = service.clone();
+        let wait_token = ipad_token.clone();
+        let wait_channel = channel.clone();
+        let wait_handle = tokio::spawn(async move {
+            let req = Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v1/relay/wait")
+                .header(header::AUTHORIZATION, format!("Bearer {wait_token}"))
+                .body(Body::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "channels": [wait_channel],
+                        "since": latest_gen,
+                        "timeout_ms": 5000,
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap();
+            let res = handle(State(wait_svc), req).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        service.gateway.relay_bus.notify(&channel);
+        let waited = tokio::time::timeout(Duration::from_secs(2), wait_handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(waited["changed"], true);
+        assert_eq!(waited["channels"][0], channel);
 
         server.abort();
     }
