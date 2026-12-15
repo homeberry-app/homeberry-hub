@@ -449,7 +449,9 @@ fn ensure_column(
     let cols: Vec<TableColumnInfo> =
         diesel::sql_query(format!("PRAGMA table_info({table})")).load(tx)?;
     if !cols.iter().any(|c| c.name == column) {
-        tx.batch_execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {column_def};"))?;
+        tx.batch_execute(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {column_def};"
+        ))?;
     }
     Ok(())
 }
@@ -556,8 +558,11 @@ fn compute_entitlement(
                 .or(expires_at)
                 .map(|e| e + GRACE_PERIOD_SECONDS)
         }),
-        EntitlementStatus::Active | EntitlementStatus::BillingGrace => grace_until
-            .or_else(|| billing_grace_until.or(expires_at).map(|e| e + GRACE_PERIOD_SECONDS)),
+        EntitlementStatus::Active | EntitlementStatus::BillingGrace => grace_until.or_else(|| {
+            billing_grace_until
+                .or(expires_at)
+                .map(|e| e + GRACE_PERIOD_SECONDS)
+        }),
         _ => grace_until,
     };
 
@@ -605,7 +610,8 @@ fn entitlement_to_write_access(ent: &AccountEntitlement, now: i64) -> TenantWrit
 impl ControlStore {
     pub fn open(path: &Path) -> Result<Self> {
         let existed = path.exists();
-        let mut conn = SqliteConnection::establish(path.to_str().ok_or("invalid control DB path")?)?;
+        let mut conn =
+            SqliteConnection::establish(path.to_str().ok_or("invalid control DB path")?)?;
         with_busy_retry(|| {
             conn.batch_execute(
                 "PRAGMA busy_timeout=5000;
@@ -1469,7 +1475,11 @@ impl ControlStore {
         })
     }
 
-    pub fn evaluate_entitlement(&mut self, account_id: &str, now: i64) -> Result<AccountEntitlement> {
+    pub fn evaluate_entitlement(
+        &mut self,
+        account_id: &str,
+        now: i64,
+    ) -> Result<AccountEntitlement> {
         self.evaluate_entitlement_with_leeway(account_id, now, DEFAULT_WEBHOOK_LEEWAY_SECONDS)
     }
 
@@ -1483,12 +1493,11 @@ impl ControlStore {
     }
 
     pub fn tenant_has_owner(&mut self, tenant_id: &str) -> Result<bool> {
-        let owner: Option<ScalarOptText> = diesel::sql_query(
-            "SELECT owner_account_id AS value FROM hubs WHERE tenant_id = ?",
-        )
-        .bind::<Text, _>(tenant_id)
-        .get_result(&mut self.conn)
-        .optional()?;
+        let owner: Option<ScalarOptText> =
+            diesel::sql_query("SELECT owner_account_id AS value FROM hubs WHERE tenant_id = ?")
+                .bind::<Text, _>(tenant_id)
+                .get_result(&mut self.conn)
+                .optional()?;
         Ok(matches!(owner, Some(ScalarOptText { value: Some(_) })))
     }
 
@@ -1546,7 +1555,14 @@ impl ControlStore {
         } else {
             None
         };
-        self.register_hub_with_metadata(tenant_id, name, owner_account_id, storekit_tx_hash, source, None)
+        self.register_hub_with_metadata(
+            tenant_id,
+            name,
+            owner_account_id,
+            storekit_tx_hash,
+            source,
+            None,
+        )
     }
 
     pub fn register_hub_with_metadata(
@@ -1918,7 +1934,11 @@ impl ControlStore {
     }
 
     #[allow(dead_code)]
-    pub fn accept_member_invite(&mut self, code: &str, account_id: &str) -> Result<(String, HubRole)> {
+    pub fn accept_member_invite(
+        &mut self,
+        code: &str,
+        account_id: &str,
+    ) -> Result<(String, HubRole)> {
         self.accept_member_invite_with_leeway(code, account_id, DEFAULT_WEBHOOK_LEEWAY_SECONDS)
     }
 
@@ -2124,10 +2144,7 @@ impl ControlStore {
         })
     }
 
-    pub fn create_oauth_state(
-        &mut self,
-        provider: &str,
-    ) -> Result<(String, String, String)> {
+    pub fn create_oauth_state(&mut self, provider: &str) -> Result<(String, String, String)> {
         let state = random_secret()?;
         let nonce = random_secret()?;
         let pkce_verifier = random_secret()?;
@@ -2334,7 +2351,12 @@ fn tenant_policy_tx(
             entitlement_to_write_access(o, now)
         }
         // Beta invite-provisioned Hub without a StoreKit transaction remains allowed.
-        (_, None) if matches!(hub.entitlement_source.as_deref(), Some("invite" | "admin_allowlist")) => {
+        (_, None)
+            if matches!(
+                hub.entitlement_source.as_deref(),
+                Some("invite" | "admin_allowlist")
+            ) =>
+        {
             TenantWriteAccess::Allowed {
                 expires_at: None,
                 billing_grace_until: None,
@@ -2420,7 +2442,12 @@ mod tests {
         let mut store = ControlStore::open(&dir.path().join("control.sqlite")).unwrap();
 
         let owner = store
-            .upsert_oauth_account("apple", "apple-sub-owner", Some("Matt"), Some("m@example.com"))
+            .upsert_oauth_account(
+                "apple",
+                "apple-sub-owner",
+                Some("Matt"),
+                Some("m@example.com"),
+            )
             .unwrap();
         let spouse = store
             .upsert_oauth_account("apple", "apple-sub-spouse", Some("Kelsie"), None)
@@ -2461,7 +2488,11 @@ mod tests {
         assert_eq!(joined_tid, tid1);
         assert_eq!(joined_role, HubRole::CoAdmin);
         // Invite is single-use.
-        assert!(store.accept_member_invite(&invite.code, &spouse.id).is_err());
+        assert!(
+            store
+                .accept_member_invite(&invite.code, &spouse.id)
+                .is_err()
+        );
 
         // Linking an already-owned Hub by another member NEVER escalates them to Owner.
         let non_owner_link = store

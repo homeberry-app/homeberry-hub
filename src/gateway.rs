@@ -57,8 +57,7 @@ pub struct AccessDeniedInfo {
     pub error: &'static str,
 }
 
-pub type AccessChecker =
-    Arc<dyn Fn() -> std::result::Result<(), AccessDeniedInfo> + Send + Sync>;
+pub type AccessChecker = Arc<dyn Fn() -> std::result::Result<(), AccessDeniedInfo> + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RateLimitClass {
@@ -192,15 +191,24 @@ fn etag_matches(if_none_match: Option<&str>, digest_hex: &str) -> bool {
 
 #[derive(Clone, Debug)]
 pub(crate) enum RelayEventKind {
-    ChannelUpdated { generation: u64 },
-    Published { sender_id: u64, payload: String },
-    HubPaused { paused: bool },
+    ChannelUpdated {
+        generation: u64,
+    },
+    Published {
+        sender_id: u64,
+        payload: String,
+    },
+    HubPaused {
+        paused: bool,
+    },
     AccessChanged {
         code: &'static str,
         access_state: &'static str,
         grace_until: Option<i64>,
     },
-    DeviceRevoked { vault_id: String },
+    DeviceRevoked {
+        vault_id: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -329,10 +337,11 @@ async fn handle_stream_upgrade(service: Service, request: Request) -> Response {
     if request.headers().contains_key(header::ORIGIN)
         || request.headers().contains_key("sec-fetch-site")
     {
-        service
-            .gateway
-            .events
-            .record("warn", "stream", "Rejected browser-origin WebSocket request");
+        service.gateway.events.record(
+            "warn",
+            "stream",
+            "Rejected browser-origin WebSocket request",
+        );
         return error(StatusCode::FORBIDDEN, "native clients only");
     }
     let authorization = request.headers().get_all(header::AUTHORIZATION);
@@ -380,7 +389,10 @@ async fn handle_stream_upgrade(service: Service, request: Request) -> Response {
             .gateway
             .events
             .record("warn", "stream", "WebSocket connection limit reached");
-        return error(StatusCode::SERVICE_UNAVAILABLE, "Hub stream busy; retry later");
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Hub stream busy; retry later",
+        );
     };
     let ws = match WebSocketUpgrade::from_request(request, &()).await {
         Ok(upgrade) => upgrade,
@@ -961,11 +973,7 @@ async fn handle_lan_admin(service: Service, request: Request) -> Response {
         let is_head = method == axum::http::Method::HEAD;
         match path.as_str() {
             "/api/mode" => {
-                return admin_json(
-                    StatusCode::OK,
-                    serde_json::json!({"mode": "local"}),
-                    None,
-                );
+                return admin_json(StatusCode::OK, serde_json::json!({"mode": "local"}), None);
             }
             "/" => {
                 return admin_response(
@@ -1924,7 +1932,10 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
             let mut cursor: Option<&(dyn std::error::Error + 'static)> = Some(&err);
             let mut oversized = false;
             while let Some(e) = cursor {
-                if e.to_string().to_ascii_lowercase().contains("length limit exceeded") {
+                if e.to_string()
+                    .to_ascii_lowercase()
+                    .contains("length limit exceeded")
+                {
                     oversized = true;
                     break;
                 }
@@ -2009,46 +2020,44 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
                 break;
             }
             match tokio::time::timeout(remaining, rx.recv()).await {
-                Ok(Ok(notice)) => {
-                    match notice.kind {
-                        RelayEventKind::HubPaused { paused: true } => {
-                            return hub_paused_response();
-                        }
-                        RelayEventKind::AccessChanged {
-                            code,
-                            access_state,
-                            grace_until,
-                        } => {
-                            return (
-                                StatusCode::PAYMENT_REQUIRED,
-                                axum::Json(serde_json::json!({
-                                    "ok": false,
-                                    "code": code,
-                                    "access_state": access_state,
-                                    "grace_until": grace_until,
-                                    "error": "Cloud Hub subscription access changed.",
-                                })),
-                            )
-                                .into_response();
-                        }
-                        RelayEventKind::DeviceRevoked { vault_id: target }
-                            if target == wait_vault_id =>
-                        {
-                            return coded_error(
-                                StatusCode::UNAUTHORIZED,
-                                "device_revoked",
-                                "Device access was revoked.",
-                            );
-                        }
-                        RelayEventKind::ChannelUpdated { .. }
-                            if normalized_channels.contains(&notice.channel) =>
-                        {
-                            matched.push(notice.channel);
-                            break;
-                        }
-                        _ => {}
+                Ok(Ok(notice)) => match notice.kind {
+                    RelayEventKind::HubPaused { paused: true } => {
+                        return hub_paused_response();
                     }
-                }
+                    RelayEventKind::AccessChanged {
+                        code,
+                        access_state,
+                        grace_until,
+                    } => {
+                        return (
+                            StatusCode::PAYMENT_REQUIRED,
+                            axum::Json(serde_json::json!({
+                                "ok": false,
+                                "code": code,
+                                "access_state": access_state,
+                                "grace_until": grace_until,
+                                "error": "Cloud Hub subscription access changed.",
+                            })),
+                        )
+                            .into_response();
+                    }
+                    RelayEventKind::DeviceRevoked { vault_id: target }
+                        if target == wait_vault_id =>
+                    {
+                        return coded_error(
+                            StatusCode::UNAUTHORIZED,
+                            "device_revoked",
+                            "Device access was revoked.",
+                        );
+                    }
+                    RelayEventKind::ChannelUpdated { .. }
+                        if normalized_channels.contains(&notice.channel) =>
+                    {
+                        matched.push(notice.channel);
+                        break;
+                    }
+                    _ => {}
+                },
                 Ok(Err(broadcast::error::RecvError::Lagged(_))) => {
                     matched = bus.changed_since(&normalized_channels, input.since);
                     if !matched.is_empty() {
@@ -2912,9 +2921,10 @@ mod tests {
             header::AUTHORIZATION,
             HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
         );
-        browser_req
-            .headers_mut()
-            .insert(header::ORIGIN, HeaderValue::from_static("https://evil.example"));
+        browser_req.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://evil.example"),
+        );
         let browser_err = tokio_tungstenite::connect_async(browser_req)
             .await
             .unwrap_err();
@@ -3174,10 +3184,12 @@ mod tests {
         // 4. Generate pairing code natively
         let (st, pair) = call(axum::http::Method::POST, "/v1/manage/pairing", vec![]).await;
         assert_eq!(st, StatusCode::OK);
-        assert!(pair["code"]
-            .as_str()
-            .unwrap()
-            .starts_with("homeberry-hub:v1|"));
+        assert!(
+            pair["code"]
+                .as_str()
+                .unwrap()
+                .starts_with("homeberry-hub:v1|")
+        );
 
         // 5. Rename another device
         let (st, _) = call(
@@ -3258,7 +3270,9 @@ mod tests {
             let res = handle(State(service.clone()), req).await;
             assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
             assert_eq!(
-                res.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+                res.headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok()),
                 Some(format!("\"{digest1}\"").as_str())
             );
             let bytes = to_bytes(res.into_body(), 1024).await.unwrap();
@@ -3277,7 +3291,9 @@ mod tests {
             let res = handle(State(service.clone()), req).await;
             assert_eq!(res.status(), StatusCode::OK);
             assert_eq!(
-                res.headers().get(header::ETAG).and_then(|v| v.to_str().ok()),
+                res.headers()
+                    .get(header::ETAG)
+                    .and_then(|v| v.to_str().ok()),
                 Some(format!("\"{digest1}\"").as_str())
             );
             let bytes = to_bytes(res.into_body(), 1024).await.unwrap();
@@ -3309,7 +3325,10 @@ mod tests {
             .header("X-Prism-Relay-Sequence", "2")
             .body(Body::from(env2.clone()))
             .unwrap();
-        assert_eq!(handle(State(service.clone()), put2).await.status(), StatusCode::OK);
+        assert_eq!(
+            handle(State(service.clone()), put2).await.status(),
+            StatusCode::OK
+        );
 
         let fresh_req = Request::builder()
             .method(axum::http::Method::GET)
@@ -3485,7 +3504,10 @@ mod tests {
             .header("X-Prism-Relay-Sequence", "1")
             .body(Body::from(env1.clone()))
             .unwrap();
-        assert_eq!(handle(State(service.clone()), retry_req).await.status(), StatusCode::OK);
+        assert_eq!(
+            handle(State(service.clone()), retry_req).await.status(),
+            StatusCode::OK
+        );
         assert!(
             bus_rx.try_recv().is_err(),
             "idempotent relay retry must not re-fire channel_updated"
@@ -3502,7 +3524,10 @@ mod tests {
             .header("X-Prism-Relay-Sequence", "2")
             .body(Body::from(env2))
             .unwrap();
-        assert_eq!(handle(State(service.clone()), advance_req).await.status(), StatusCode::OK);
+        assert_eq!(
+            handle(State(service.clone()), advance_req).await.status(),
+            StatusCode::OK
+        );
         assert!(bus_rx.try_recv().is_ok());
 
         // Out-of-order older sequence 1 -> 409 Conflict with current head (sequence: 2).

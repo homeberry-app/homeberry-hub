@@ -108,7 +108,9 @@ impl Store {
         }
         let embedded = u64::from_be_bytes(body[8..16].try_into()?);
         if embedded != sequence as u64 {
-            return Err(Box::new(StoreError::InvalidInput("relay sequence mismatch")));
+            return Err(Box::new(StoreError::InvalidInput(
+                "relay sequence mismatch",
+            )));
         }
         let id = digest(body);
         with_busy_retry(|| {
@@ -248,7 +250,8 @@ impl Store {
                         .select(count_star())
                         .first(tx)?;
                     let already_exists: bool = diesel::select(exists(
-                        schema::relay_mailboxes::table.filter(schema::relay_mailboxes::id.eq(channel)),
+                        schema::relay_mailboxes::table
+                            .filter(schema::relay_mailboxes::id.eq(channel)),
                     ))
                     .get_result(tx)?;
                     if !already_exists && count >= MAX_MAILBOXES {

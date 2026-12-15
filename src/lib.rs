@@ -721,8 +721,11 @@ mod retention_tests {
         .unwrap();
         assert_eq!(recovered, 3);
 
-        let err = with_busy_retry::<(), _>(|| Err("SQLITE_BUSY: database is locked".into()))
-            .unwrap_err();
-        assert!(matches!(err.downcast_ref::<StoreError>(), Some(StoreError::Busy)));
+        let err =
+            with_busy_retry::<(), _>(|| Err("SQLITE_BUSY: database is locked".into())).unwrap_err();
+        assert!(matches!(
+            err.downcast_ref::<StoreError>(),
+            Some(StoreError::Busy)
+        ));
     }
 }

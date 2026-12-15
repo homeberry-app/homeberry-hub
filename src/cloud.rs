@@ -134,7 +134,12 @@ impl CloudConfig {
         let allowed_product_ids = non_empty_env("CLOUD_PRODUCT_IDS")
             .map(|s| split_csv(&s))
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_PRODUCT_IDS.iter().map(|s| (*s).to_owned()).collect());
+            .unwrap_or_else(|| {
+                DEFAULT_PRODUCT_IDS
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect()
+            });
 
         let allowed_storekit_environments = non_empty_env("CLOUD_STOREKIT_ENVIRONMENTS")
             .map(|s| split_csv(&s))
@@ -554,7 +559,10 @@ pub fn verify_storekit2_jws_active_with_env(
     Ok(tx)
 }
 
-fn transaction_to_subscription_event(tx: &StoreKit2Transaction, now_unix_secs: u64) -> SubscriptionEvent {
+fn transaction_to_subscription_event(
+    tx: &StoreKit2Transaction,
+    now_unix_secs: u64,
+) -> SubscriptionEvent {
     let tx_hash = digest(tx.original_transaction_id.as_bytes());
     let signed_ms = tx
         .signed_date
@@ -650,7 +658,8 @@ pub fn verify_apple_notification_v2_with_root(
         None
     };
 
-    let renewal: Option<StoreKit2RenewalInfo> = if let Some(ref ren_jws) = data.signed_renewal_info {
+    let renewal: Option<StoreKit2RenewalInfo> = if let Some(ref ren_jws) = data.signed_renewal_info
+    {
         let parsed: StoreKit2RenewalInfo =
             verify_apple_jws_with_root(ren_jws, root_ca_der, now_unix_secs)?;
         if parsed.original_transaction_id.trim().is_empty() {
@@ -675,14 +684,18 @@ pub fn verify_apple_notification_v2_with_root(
     let orig_tx_id = match (&tx, &renewal) {
         (Some(t), Some(r)) => {
             if t.original_transaction_id != r.original_transaction_id {
-                return Err("notification transaction and renewal originalTransactionId mismatch".into());
+                return Err(
+                    "notification transaction and renewal originalTransactionId mismatch".into(),
+                );
             }
             t.original_transaction_id.clone()
         }
         (Some(t), None) => t.original_transaction_id.clone(),
         (None, Some(r)) => r.original_transaction_id.clone(),
         (None, None) => {
-            return Err("notification missing both signedTransactionInfo and signedRenewalInfo".into());
+            return Err(
+                "notification missing both signedTransactionInfo and signedRenewalInfo".into(),
+            );
         }
     };
 
@@ -811,7 +824,9 @@ impl TenantPolicyCache {
                         if remaining <= 0 {
                             return;
                         }
-                        Duration::from_secs(remaining.min(POLICY_CACHE_ACTIVE_TTL.as_secs() as i64) as u64)
+                        Duration::from_secs(
+                            remaining.min(POLICY_CACHE_ACTIVE_TTL.as_secs() as i64) as u64
+                        )
                     }
                     None => POLICY_CACHE_ACTIVE_TTL,
                 }
@@ -998,11 +1013,10 @@ impl CloudState {
                 .gateway
                 .alive
                 .store(false, std::sync::atomic::Ordering::SeqCst);
-            service.gateway.relay_bus.notify_access_changed(
-                "hub_deleted",
-                "deleted",
-                None,
-            );
+            service
+                .gateway
+                .relay_bus
+                .notify_access_changed("hub_deleted", "deleted", None);
         }
     }
 
@@ -1019,11 +1033,12 @@ impl CloudState {
         let state_clone = self.clone();
         let tid = tenant_id.to_owned();
         let leeway = self.config.webhook_expiry_leeway_secs;
-        let fetched = tokio::task::spawn_blocking(move || -> Result<Option<TenantPolicySnapshot>> {
-            let mut control = state_clone.open_control()?;
-            control.tenant_policy(&tid, now_seconds(), leeway)
-        })
-        .await;
+        let fetched =
+            tokio::task::spawn_blocking(move || -> Result<Option<TenantPolicySnapshot>> {
+                let mut control = state_clone.open_control()?;
+                control.tenant_policy(&tid, now_seconds(), leeway)
+            })
+            .await;
         match fetched {
             Ok(Ok(Some(snapshot))) => {
                 self.policy_cache
@@ -1121,7 +1136,10 @@ impl CloudState {
                 service.gateway.events.record(
                     "warn",
                     "billing",
-                    format!("Propagated entitlement change to active streams ({})", info.code),
+                    format!(
+                        "Propagated entitlement change to active streams ({})",
+                        info.code
+                    ),
                 );
                 service.gateway.relay_bus.notify_access_changed(
                     info.code,
@@ -1172,11 +1190,7 @@ fn cloud_err(status: StatusCode, error: impl Into<String>) -> Response {
         .into_response()
 }
 
-fn cloud_coded_err(
-    status: StatusCode,
-    code: &'static str,
-    error: impl Into<String>,
-) -> Response {
+fn cloud_coded_err(status: StatusCode, code: &'static str, error: impl Into<String>) -> Response {
     (
         status,
         Json(serde_json::json!({
@@ -1247,7 +1261,10 @@ fn access_denied_response(access: &TenantWriteAccess) -> Response {
     } = access
         && let Some(obj) = body.as_object_mut()
     {
-        obj.insert("in_billing_retry".into(), serde_json::json!(in_billing_retry));
+        obj.insert(
+            "in_billing_retry".into(),
+            serde_json::json!(in_billing_retry),
+        );
     }
     if let TenantWriteAccess::Revoked {
         revoked_at: Some(ts),
@@ -1259,7 +1276,11 @@ fn access_denied_response(access: &TenantWriteAccess) -> Response {
     (StatusCode::PAYMENT_REQUIRED, Json(body)).into_response()
 }
 
-fn cloud_static_response(status: StatusCode, body: Vec<u8>, content_type: &'static str) -> Response {
+fn cloud_static_response(
+    status: StatusCode,
+    body: Vec<u8>,
+    content_type: &'static str,
+) -> Response {
     let mut response = (status, body).into_response();
     let headers = response.headers_mut();
     headers.insert(
@@ -1399,7 +1420,10 @@ async fn handle_static_asset(request: Request) -> Response {
     let is_head = method == Method::HEAD;
     let path = request.uri().path();
     let (bytes, content_type): (&[u8], &'static str) = match path {
-        "/" => (include_bytes!("../web/index.html"), "text/html; charset=utf-8"),
+        "/" => (
+            include_bytes!("../web/index.html"),
+            "text/html; charset=utf-8",
+        ),
         "/favicon.ico" | "/admin/favicon.svg" => {
             (include_bytes!("../web/favicon.svg"), "image/svg+xml")
         }
@@ -1409,10 +1433,7 @@ async fn handle_static_asset(request: Request) -> Response {
             "text/javascript; charset=utf-8",
         ),
         "/admin/brand-mark.svg" => (include_bytes!("../web/hub-mark.svg"), "image/svg+xml"),
-        "/admin/brand.js" => (
-            include_bytes!("../web/brand.js"),
-            "application/javascript",
-        ),
+        "/admin/brand.js" => (include_bytes!("../web/brand.js"), "application/javascript"),
         "/admin/pwa.js" => (
             include_bytes!("../web/pwa.js"),
             "text/javascript; charset=utf-8",
@@ -1525,11 +1546,12 @@ async fn handle_apple_oauth_callback(
     State(state): State<CloudState>,
     request: Request,
 ) -> Response {
-    let Ok(body) =
-        tokio::time::timeout(Duration::from_secs(5), to_bytes(request.into_body(), 16 * 1024))
-            .await
-            .unwrap_or(Err(axum::Error::new("timeout")))
-    else {
+    let Ok(body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        to_bytes(request.into_body(), 16 * 1024),
+    )
+    .await
+    .unwrap_or(Err(axum::Error::new("timeout"))) else {
         return redirect_with_error("callback_timeout");
     };
     let Ok(form) = serde_urlencoded::from_bytes::<AppleCallbackForm>(&body) else {
@@ -1806,26 +1828,24 @@ async fn handle_provision(
     };
 
     // Optional native Sign in with Apple linking during initial provision.
-    let verified_apple: Option<VerifiedOAuthIdentity> = if let Some(tok) = apple_id_token
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-    {
-        match state
-            .apple_oauth
-            .verify_id_token(tok, apple_nonce.as_deref())
-            .await
-        {
-            Ok(id) => Some(id),
-            Err(_) => {
-                return cloud_err(
-                    StatusCode::UNAUTHORIZED,
-                    "Sign in with Apple identity token verification failed",
-                );
+    let verified_apple: Option<VerifiedOAuthIdentity> =
+        if let Some(tok) = apple_id_token.as_deref().filter(|s| !s.trim().is_empty()) {
+            match state
+                .apple_oauth
+                .verify_id_token(tok, apple_nonce.as_deref())
+                .await
+            {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    return cloud_err(
+                        StatusCode::UNAUTHORIZED,
+                        "Sign in with Apple identity token verification failed",
+                    );
+                }
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     let device_name = raw_device_name
         .as_deref()
@@ -1843,85 +1863,88 @@ async fn handle_provision(
     let state_clone = state.clone();
     let tid = tenant_id.clone();
     let leeway = state.config.webhook_expiry_leeway_secs;
-    let outcome = tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>)> {
-        let _guard = state_clone
-            .bootstrap_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = state_clone.tenant_dir(&tid);
-        let is_new_dir = !dir.exists();
-        if is_new_dir && state_clone.count_existing_tenants() >= state_clone.config.max_tenants {
-            return Err("cloud hub tenant capacity reached".into());
-        }
-        private_directory(&dir)?;
-        let mut store = Store::open(&dir)?;
-        store.set_network_enabled(true)?;
-        if is_new_dir {
-            let _ = store.configure(HubConfig {
-                name: hub_name.clone(),
-                accepting_backups: true,
-            });
-        }
-        let (paired_token, owner_vault_id) = if store.has_paired_devices()? {
-            (None, None)
-        } else {
-            let (invitation, _) = store.create_pairing()?;
-            let token = random_secret()?;
-            let vault_id = store.pair(PairRequest {
-                invitation,
-                token: token.clone(),
-                name: device_name,
-            })?;
-            (Some(token), Some(vault_id))
-        };
-
-        let mut control = state_clone.open_control()?;
-        let now = now_seconds();
-        // Always persist verified StoreKit subscription state (even for unlinked tenants)
-        // so expiry, billing grace, and ASSN v2 revocations are strictly enforced.
-        if let Some(sub_event) = subscription_event {
-            let _ = control.apply_subscription_event(sub_event, now, leeway)?;
-        }
-        let mut linked_account_id: Option<String> = None;
-        if let Some(ref apple) = verified_apple {
-            let account = control.upsert_oauth_account(
-                &apple.provider,
-                &apple.subject,
-                None,
-                apple.email_hint.as_deref(),
-            )?;
-            if state_clone.is_admin_subject(&apple.subject) {
-                control.set_entitlement(
-                    &account.id,
-                    EntitlementStatus::Active,
-                    "admin_allowlist",
-                    entitlement_tx_hash.as_deref(),
-                    None,
-                )?;
-            } else if let Some(ref tx_hash) = entitlement_tx_hash {
-                let _ = control.bind_account_to_subscription(&account.id, tx_hash, now, leeway)?;
-            } else {
-                control.set_entitlement(
-                    &account.id,
-                    EntitlementStatus::Active,
-                    entitlement_source,
-                    None,
-                    None,
-                )?;
+    let outcome =
+        tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>)> {
+            let _guard = state_clone
+                .bootstrap_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let dir = state_clone.tenant_dir(&tid);
+            let is_new_dir = !dir.exists();
+            if is_new_dir && state_clone.count_existing_tenants() >= state_clone.config.max_tenants
+            {
+                return Err("cloud hub tenant capacity reached".into());
             }
-            linked_account_id = Some(account.id);
-        }
-        control.register_hub_with_metadata(
-            &tid,
-            &hub_name,
-            linked_account_id.as_deref(),
-            entitlement_tx_hash.as_deref(),
-            Some(entitlement_source),
-            owner_vault_id.as_deref(),
-        )?;
-        Ok((paired_token, linked_account_id))
-    })
-    .await;
+            private_directory(&dir)?;
+            let mut store = Store::open(&dir)?;
+            store.set_network_enabled(true)?;
+            if is_new_dir {
+                let _ = store.configure(HubConfig {
+                    name: hub_name.clone(),
+                    accepting_backups: true,
+                });
+            }
+            let (paired_token, owner_vault_id) = if store.has_paired_devices()? {
+                (None, None)
+            } else {
+                let (invitation, _) = store.create_pairing()?;
+                let token = random_secret()?;
+                let vault_id = store.pair(PairRequest {
+                    invitation,
+                    token: token.clone(),
+                    name: device_name,
+                })?;
+                (Some(token), Some(vault_id))
+            };
+
+            let mut control = state_clone.open_control()?;
+            let now = now_seconds();
+            // Always persist verified StoreKit subscription state (even for unlinked tenants)
+            // so expiry, billing grace, and ASSN v2 revocations are strictly enforced.
+            if let Some(sub_event) = subscription_event {
+                let _ = control.apply_subscription_event(sub_event, now, leeway)?;
+            }
+            let mut linked_account_id: Option<String> = None;
+            if let Some(ref apple) = verified_apple {
+                let account = control.upsert_oauth_account(
+                    &apple.provider,
+                    &apple.subject,
+                    None,
+                    apple.email_hint.as_deref(),
+                )?;
+                if state_clone.is_admin_subject(&apple.subject) {
+                    control.set_entitlement(
+                        &account.id,
+                        EntitlementStatus::Active,
+                        "admin_allowlist",
+                        entitlement_tx_hash.as_deref(),
+                        None,
+                    )?;
+                } else if let Some(ref tx_hash) = entitlement_tx_hash {
+                    let _ =
+                        control.bind_account_to_subscription(&account.id, tx_hash, now, leeway)?;
+                } else {
+                    control.set_entitlement(
+                        &account.id,
+                        EntitlementStatus::Active,
+                        entitlement_source,
+                        None,
+                        None,
+                    )?;
+                }
+                linked_account_id = Some(account.id);
+            }
+            control.register_hub_with_metadata(
+                &tid,
+                &hub_name,
+                linked_account_id.as_deref(),
+                entitlement_tx_hash.as_deref(),
+                Some(entitlement_source),
+                owner_vault_id.as_deref(),
+            )?;
+            Ok((paired_token, linked_account_id))
+        })
+        .await;
 
     let endpoint = format!("{}/t/{tenant_id}", state.config.public_url);
     match outcome {
@@ -2336,7 +2359,9 @@ async fn handle_native_create_hub(
             .device_name
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.chars().count() <= 60 && !s.chars().any(char::is_control))
+            .filter(|s| {
+                !s.is_empty() && s.chars().count() <= 60 && !s.chars().any(char::is_control)
+            })
             .unwrap_or("Primary Device")
             .to_owned();
 
@@ -2441,10 +2466,11 @@ async fn handle_device_create_pairing_code(
         Ok(Ok(Some((secret, expires)))) => {
             let pairing_code = format_cloud_pairing_code(&endpoint, &secret, expires);
             let qr_svg = render_qr_svg(&pairing_code).unwrap_or_default();
-            service
-                .gateway
-                .events
-                .record("info", "pair", "Device generated Cloud Hub pairing code");
+            service.gateway.events.record(
+                "info",
+                "pair",
+                "Device generated Cloud Hub pairing code",
+            );
             Json(serde_json::json!({
                 "ok": true,
                 "pairing_code": pairing_code,
@@ -2530,10 +2556,7 @@ async fn handle_cloud_me(State(state): State<CloudState>, request: Request) -> R
         let entitlement = control.evaluate_entitlement(&account_id, now_seconds())?;
         let hubs = summarize_account_hubs(&state_clone, &mut control, &account_id)?;
         let owned_count = control.count_owned_hubs(&account_id)?;
-        let total_bytes: i64 = hubs
-            .iter()
-            .filter_map(|h| h["bytes"].as_i64())
-            .sum();
+        let total_bytes: i64 = hubs.iter().filter_map(|h| h["bytes"].as_i64()).sum();
         Ok(serde_json::json!({
             "ok": true,
             "csrf_token": csrf,
@@ -2560,10 +2583,7 @@ struct RedeemInvitePayload {
     invite_code: String,
 }
 
-async fn handle_cloud_redeem_invite(
-    State(state): State<CloudState>,
-    request: Request,
-) -> Response {
+async fn handle_cloud_redeem_invite(State(state): State<CloudState>, request: Request) -> Response {
     let (session, _) = match require_session(&state, request.headers(), true).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -2581,13 +2601,7 @@ async fn handle_cloud_redeem_invite(
     let account_id = session.account_id.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<AccountEntitlement> {
         let mut control = state_clone.open_control()?;
-        control.set_entitlement(
-            &account_id,
-            EntitlementStatus::Active,
-            "invite",
-            None,
-            None,
-        )?;
+        control.set_entitlement(&account_id, EntitlementStatus::Active, "invite", None, None)?;
         control.evaluate_entitlement_with_leeway(
             &account_id,
             now_seconds(),
@@ -2600,7 +2614,10 @@ async fn handle_cloud_redeem_invite(
             state.invalidate_account_tenants(&session.account_id);
             Json(serde_json::json!({ "ok": true, "entitlement": entitlement })).into_response()
         }
-        _ => cloud_err(StatusCode::INTERNAL_SERVER_ERROR, "could not activate invite"),
+        _ => cloud_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not activate invite",
+        ),
     }
 }
 
@@ -2734,7 +2751,10 @@ async fn require_hub_role(
     .map_err(|_| cloud_err(StatusCode::INTERNAL_SERVER_ERROR, "role check failed"))?;
 
     let Some(role) = role else {
-        return Err(cloud_err(StatusCode::FORBIDDEN, "access denied to this Hub"));
+        return Err(cloud_err(
+            StatusCode::FORBIDDEN,
+            "access denied to this Hub",
+        ));
     };
     if owner_only && role != HubRole::Owner {
         return Err(cloud_err(
@@ -2801,7 +2821,10 @@ async fn handle_cloud_hub_status(
 
     match result {
         Ok(Ok(val)) => Json(val).into_response(),
-        _ => cloud_err(StatusCode::INTERNAL_SERVER_ERROR, "could not read hub status"),
+        _ => cloud_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not read hub status",
+        ),
     }
 }
 
@@ -2868,10 +2891,11 @@ async fn handle_cloud_update_hub(
             if let Some(p) = payload.paused {
                 service.gateway.relay_bus.notify_paused(p);
             }
-            service
-                .gateway
-                .events
-                .record("info", "config", format!("Updated Hub settings ({})", cfg.name));
+            service.gateway.events.record(
+                "info",
+                "config",
+                format!("Updated Hub settings ({})", cfg.name),
+            );
             Json(serde_json::json!({ "ok": true, "config": cfg, "paused": paused })).into_response()
         }
         Ok(Err(err)) => cloud_err(StatusCode::BAD_REQUEST, err.to_string()),
@@ -3050,10 +3074,11 @@ async fn handle_cloud_revoke_device(
         Ok(Ok(revoked)) => {
             if revoked {
                 service.gateway.relay_bus.notify_device_revoked(&device_id);
-                service
-                    .gateway
-                    .events
-                    .record("warn", "devices", "Revoked paired device via web dashboard");
+                service.gateway.events.record(
+                    "warn",
+                    "devices",
+                    "Revoked paired device via web dashboard",
+                );
             }
             Json(serde_json::json!({ "ok": true, "revoked": revoked })).into_response()
         }
@@ -3128,7 +3153,10 @@ async fn handle_cloud_approve_enroll(
         .unwrap_or_else(|e| e.into_inner())
         .waiting(&enroll_id)
     {
-        return cloud_err(StatusCode::NOT_FOUND, "enrollment request expired or not found");
+        return cloud_err(
+            StatusCode::NOT_FOUND,
+            "enrollment request expired or not found",
+        );
     }
     let dir = service.directory.clone();
     let pairing = tokio::task::spawn_blocking(move || -> Result<(String, i64)> {
@@ -3137,7 +3165,10 @@ async fn handle_cloud_approve_enroll(
     })
     .await;
     let Ok(Ok((code, expires))) = pairing else {
-        return cloud_err(StatusCode::INTERNAL_SERVER_ERROR, "could not approve device");
+        return cloud_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not approve device",
+        );
     };
     if let Err(err) = service
         .gateway
@@ -3148,10 +3179,11 @@ async fn handle_cloud_approve_enroll(
     {
         return cloud_err(StatusCode::BAD_REQUEST, err.to_string());
     }
-    service
-        .gateway
-        .events
-        .record("info", "enroll", "Approved pending device via web dashboard");
+    service.gateway.events.record(
+        "info",
+        "enroll",
+        "Approved pending device via web dashboard",
+    );
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -3170,11 +3202,17 @@ async fn handle_cloud_reject_enroll(
     let Some(service) = state.get_or_load_tenant_service(&tenant_id) else {
         return cloud_err(StatusCode::NOT_FOUND, "hub not found");
     };
-    service.gateway.enrollments.lock().unwrap().reject(&enroll_id);
     service
         .gateway
-        .events
-        .record("info", "enroll", "Rejected pending device via web dashboard");
+        .enrollments
+        .lock()
+        .unwrap()
+        .reject(&enroll_id);
+    service.gateway.events.record(
+        "info",
+        "enroll",
+        "Rejected pending device via web dashboard",
+    );
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
@@ -3197,7 +3235,9 @@ async fn handle_cloud_list_members(
     })
     .await;
     match res {
-        Ok(Ok(members)) => Json(serde_json::json!({ "ok": true, "members": members })).into_response(),
+        Ok(Ok(members)) => {
+            Json(serde_json::json!({ "ok": true, "members": members })).into_response()
+        }
         _ => cloud_err(StatusCode::INTERNAL_SERVER_ERROR, "could not list members"),
     }
 }
@@ -3294,7 +3334,9 @@ async fn handle_cloud_update_member_role(
     })
     .await;
     match res {
-        Ok(Ok(updated)) => Json(serde_json::json!({ "ok": true, "updated": updated })).into_response(),
+        Ok(Ok(updated)) => {
+            Json(serde_json::json!({ "ok": true, "updated": updated })).into_response()
+        }
         Ok(Err(err)) => cloud_err(StatusCode::BAD_REQUEST, err.to_string()),
         Err(_) => cloud_err(StatusCode::INTERNAL_SERVER_ERROR, "role update failed"),
     }
@@ -3364,10 +3406,7 @@ struct AcceptInvitePayload {
     code: String,
 }
 
-async fn handle_cloud_accept_invite(
-    State(state): State<CloudState>,
-    request: Request,
-) -> Response {
+async fn handle_cloud_accept_invite(State(state): State<CloudState>, request: Request) -> Response {
     let (session, _) = match require_session(&state, request.headers(), true).await {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -3405,7 +3444,8 @@ async fn handle_cloud_accept_invite(
                 cloud_coded_err(
                     StatusCode::PAYMENT_REQUIRED,
                     "subscription_grace_readonly",
-                    msg.trim_start_matches("subscription_grace_readonly:").trim(),
+                    msg.trim_start_matches("subscription_grace_readonly:")
+                        .trim(),
                 )
             } else if msg.starts_with("subscription_expired:") {
                 cloud_coded_err(
@@ -3417,7 +3457,10 @@ async fn handle_cloud_accept_invite(
                 cloud_coded_err(StatusCode::BAD_REQUEST, "invalid_invite", msg)
             }
         }
-        Err(_) => cloud_err(StatusCode::INTERNAL_SERVER_ERROR, "invite acceptance failed"),
+        Err(_) => cloud_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invite acceptance failed",
+        ),
     }
 }
 
@@ -3523,13 +3566,13 @@ async fn handle_cloud_export_vault(
 
     match archive_res {
         Ok(Ok(bytes)) => {
-            service
-                .gateway
-                .events
-                .record("info", "backups", "Exported encrypted vault tar.gz archive");
+            service.gateway.events.record(
+                "info",
+                "backups",
+                "Exported encrypted vault tar.gz archive",
+            );
             let short_id = &tenant_id[..12.min(tenant_id.len())];
-            let disposition =
-                format!("attachment; filename=\"homeberry-vault-{short_id}.tar.gz\"");
+            let disposition = format!("attachment; filename=\"homeberry-vault-{short_id}.tar.gz\"");
             let mut resp = (StatusCode::OK, bytes).into_response();
             let headers = resp.headers_mut();
             headers.insert(
@@ -3582,11 +3625,12 @@ async fn handle_apple_server_notification_v2(
             .insert(header::RETRY_AFTER, header::HeaderValue::from_static("5"));
         return resp;
     }
-    let Ok(body) =
-        tokio::time::timeout(Duration::from_secs(5), to_bytes(request.into_body(), 128 * 1024))
-            .await
-            .unwrap_or(Err(axum::Error::new("timeout")))
-    else {
+    let Ok(body) = tokio::time::timeout(
+        Duration::from_secs(5),
+        to_bytes(request.into_body(), 128 * 1024),
+    )
+    .await
+    .unwrap_or(Err(axum::Error::new("timeout"))) else {
         return cloud_coded_err(
             StatusCode::BAD_REQUEST,
             "invalid_webhook_body",
@@ -3797,7 +3841,9 @@ async fn handle_tenant_route(
     let Ok(new_uri) = rewritten_path.parse::<Uri>() else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "ok": false, "code": "invalid_path", "error": "invalid path" })),
+            Json(
+                serde_json::json!({ "ok": false, "code": "invalid_path", "error": "invalid path" }),
+            ),
         )
             .into_response();
     };
@@ -3906,7 +3952,10 @@ pub fn cloud_router(state: CloudState) -> Router {
         )
         // Native app Cloud APIs
         .route("/v1/cloud/provision", post(handle_provision))
-        .route("/v1/cloud/auth/apple-native", post(handle_apple_native_auth))
+        .route(
+            "/v1/cloud/auth/apple-native",
+            post(handle_apple_native_auth),
+        )
         .route("/v1/cloud/discover", post(handle_cloud_discover))
         .route("/v1/cloud/hubs/create", post(handle_native_create_hub))
         .route(
@@ -4605,7 +4654,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(export_resp.status(), StatusCode::OK);
-        let gz_bytes = to_bytes(export_resp.into_body(), 1024 * 1024).await.unwrap();
+        let gz_bytes = to_bytes(export_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
         let mut archive = tar::Archive::new(GzDecoder::new(&gz_bytes[..]));
         let names: Vec<String> = archive
             .entries()
@@ -5403,7 +5454,16 @@ mod tests {
         let tx_hash = digest(orig_tx.as_bytes());
 
         // Seed Owner (with StoreKit subscription), Spouse (Co-Admin), and Kid (Member).
-        let (owner_cookie, owner_csrf, spouse_id, spouse_cookie, spouse_csrf, tid, spouse_device_token, spouse_vault_id) = {
+        let (
+            owner_cookie,
+            owner_csrf,
+            spouse_id,
+            spouse_cookie,
+            spouse_csrf,
+            tid,
+            spouse_device_token,
+            spouse_vault_id,
+        ) = {
             let mut control = state.open_control().unwrap();
             let owner = control
                 .upsert_oauth_account("apple", "payer-sub", Some("Matt"), Some("m@example.com"))
@@ -5528,7 +5588,10 @@ mod tests {
                 axum::http::Request::builder()
                     .method("POST")
                     .uri(format!("/t/{tid}/v1/backups"))
-                    .header(header::AUTHORIZATION, format!("Bearer {spouse_device_token}"))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {spouse_device_token}"),
+                    )
                     .body(Body::from(env_bytes.clone()))
                     .unwrap(),
             )
@@ -5594,7 +5657,10 @@ mod tests {
                 axum::http::Request::builder()
                     .method("POST")
                     .uri(format!("/t/{tid}/v1/backups"))
-                    .header(header::AUTHORIZATION, format!("Bearer {spouse_device_token}"))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {spouse_device_token}"),
+                    )
                     .body(Body::from(env_bytes.clone()))
                     .unwrap(),
             )
@@ -5611,7 +5677,10 @@ mod tests {
                 axum::http::Request::builder()
                     .method("POST")
                     .uri(format!("/v1/cloud/hubs/{tid}/pairing-code"))
-                    .header(header::AUTHORIZATION, format!("Bearer {spouse_device_token}"))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {spouse_device_token}"),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -5691,7 +5760,10 @@ mod tests {
                 axum::http::Request::builder()
                     .method("POST")
                     .uri(format!("/t/{tid}/v1/backups"))
-                    .header(header::AUTHORIZATION, format!("Bearer {spouse_device_token}"))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {spouse_device_token}"),
+                    )
                     .body(Body::from(env_bytes.clone()))
                     .unwrap(),
             )
@@ -5734,7 +5806,10 @@ mod tests {
                 axum::http::Request::builder()
                     .method("GET")
                     .uri(format!("/t/{tid}/v1/backups"))
-                    .header(header::AUTHORIZATION, format!("Bearer {spouse_device_token}"))
+                    .header(
+                        header::AUTHORIZATION,
+                        format!("Bearer {spouse_device_token}"),
+                    )
                     .body(Body::empty())
                     .unwrap(),
             )

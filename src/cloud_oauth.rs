@@ -43,12 +43,8 @@ pub trait OAuthProvider: Send + Sync {
     fn id(&self) -> &'static str;
     fn display_name(&self) -> &'static str;
     fn is_web_configured(&self) -> bool;
-    fn build_authorize_url(
-        &self,
-        state: &str,
-        nonce: &str,
-        code_challenge: &str,
-    ) -> Result<String>;
+    fn build_authorize_url(&self, state: &str, nonce: &str, code_challenge: &str)
+    -> Result<String>;
 }
 
 #[derive(Clone, Debug)]
@@ -75,7 +71,8 @@ impl AppleOAuthConfig {
         let private_key_pem = env_opt("APPLE_OAUTH_PRIVATE_KEY").map(|raw| {
             if raw.contains("BEGIN PRIVATE KEY") {
                 raw.replace("\\n", "\n")
-            } else if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(raw.as_bytes())
+            } else if let Ok(decoded) =
+                base64::engine::general_purpose::STANDARD.decode(raw.as_bytes())
                 && let Ok(text) = String::from_utf8(decoded)
             {
                 text
@@ -230,7 +227,11 @@ impl AppleOAuthProvider {
         }
     }
 
-    pub async fn exchange_code(&self, code: &str, expected_nonce: &str) -> Result<VerifiedOAuthIdentity> {
+    pub async fn exchange_code(
+        &self,
+        code: &str,
+        expected_nonce: &str,
+    ) -> Result<VerifiedOAuthIdentity> {
         let client_id = self
             .config
             .client_id
@@ -290,12 +291,9 @@ impl AppleOAuthProvider {
             .ok_or("APPLE_OAUTH_PRIVATE_KEY not configured")?;
         let parsed = pem::parse(pem_text).map_err(|_| "invalid APPLE_OAUTH_PRIVATE_KEY PEM")?;
         let rng = SystemRandom::new();
-        let key_pair = EcdsaKeyPair::from_pkcs8(
-            &ECDSA_P256_SHA256_FIXED_SIGNING,
-            parsed.contents(),
-            &rng,
-        )
-        .map_err(|_| "APPLE_OAUTH_PRIVATE_KEY must be an ES256 PKCS#8 P-256 key")?;
+        let key_pair =
+            EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, parsed.contents(), &rng)
+                .map_err(|_| "APPLE_OAUTH_PRIVATE_KEY must be an ES256 PKCS#8 P-256 key")?;
 
         let header = serde_json::json!({
             "alg": "ES256",
@@ -409,8 +407,12 @@ pub fn verify_apple_id_token_with_jwks(
         .find(|k| k.kid == header.kid && k.kty == "RSA")
         .ok_or("Apple signing key not found in JWKS")?;
 
-    let n = BASE64URL.decode(&jwk.n).map_err(|_| "invalid JWK modulus")?;
-    let e = BASE64URL.decode(&jwk.e).map_err(|_| "invalid JWK exponent")?;
+    let n = BASE64URL
+        .decode(&jwk.n)
+        .map_err(|_| "invalid JWK modulus")?;
+    let e = BASE64URL
+        .decode(&jwk.e)
+        .map_err(|_| "invalid JWK exponent")?;
     let sig = BASE64URL
         .decode(parts[2])
         .map_err(|_| "invalid JWT signature encoding")?;
@@ -487,7 +489,8 @@ mod tests {
         let empty = JwkSet { keys: vec![] };
         assert!(verify_apple_id_token_with_jwks("bad", &empty, &[], None, 1000).is_err());
         let fake_header = BASE64URL.encode(r#"{"alg":"RS256","kid":"missing"}"#);
-        let fake_payload = BASE64URL.encode(r#"{"iss":"https://appleid.apple.com","aud":"x","sub":"1","exp":9999}"#);
+        let fake_payload = BASE64URL
+            .encode(r#"{"iss":"https://appleid.apple.com","aud":"x","sub":"1","exp":9999}"#);
         let fake_sig = BASE64URL.encode(b"sig");
         let jwt = format!("{fake_header}.{fake_payload}.{fake_sig}");
         assert!(verify_apple_id_token_with_jwks(&jwt, &empty, &[], None, 1000).is_err());
