@@ -39,7 +39,9 @@ struct Identity {
 pub use homeberry_sync_relay::presence::PresenceHub;
 
 const MAX_WS_CLIENTS: usize = 256;
+const MAX_WAIT_CLIENTS: usize = 64;
 const MAX_WS_CHANNELS: usize = 256;
+const MAX_RECENT_CHANNELS: usize = 1024;
 const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
@@ -225,6 +227,7 @@ pub struct RelayEventBus {
     generation: AtomicU64,
     next_client_id: AtomicU64,
     ws_slots: Arc<Semaphore>,
+    wait_slots: Arc<Semaphore>,
     recent: Mutex<HashMap<String, u64>>,
     tx: broadcast::Sender<RelayNotice>,
 }
@@ -236,6 +239,7 @@ impl Default for RelayEventBus {
             generation: AtomicU64::new(0),
             next_client_id: AtomicU64::new(1),
             ws_slots: Arc::new(Semaphore::new(MAX_WS_CLIENTS)),
+            wait_slots: Arc::new(Semaphore::new(MAX_WAIT_CLIENTS)),
             recent: Mutex::new(HashMap::new()),
             tx,
         }
@@ -255,6 +259,10 @@ impl RelayEventBus {
         self.ws_slots.clone().try_acquire_owned().ok()
     }
 
+    fn try_acquire_wait_slot(&self) -> Option<OwnedSemaphorePermit> {
+        self.wait_slots.clone().try_acquire_owned().ok()
+    }
+
     pub(crate) fn subscribe(&self) -> broadcast::Receiver<RelayNotice> {
         self.tx.subscribe()
     }
@@ -268,8 +276,14 @@ impl RelayEventBus {
         let normalized = channel.to_ascii_lowercase();
         let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut map) = self.recent.lock() {
-            if map.len() >= 1024 {
-                map.clear();
+            if !map.contains_key(&normalized)
+                && map.len() >= MAX_RECENT_CHANNELS
+                && let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, g)| **g)
+                    .map(|(key, _)| key.clone())
+            {
+                map.remove(&oldest_key);
             }
             map.insert(normalized.clone(), generation);
         }
@@ -1735,17 +1749,33 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
     if request.method() == axum::http::Method::GET && request.uri().path() == "/v1/stream" {
         return handle_stream_upgrade(service, request).await;
     }
-    let Ok(Ok(_permit)) = tokio::time::timeout(
-        Duration::from_secs(3),
-        service.slots.clone().acquire_owned(),
-    )
-    .await
-    else {
-        service
-            .gateway
-            .events
-            .record("warn", "gateway", "Hub busy (concurrency limit reached)");
-        return error(StatusCode::SERVICE_UNAVAILABLE, "Hub is busy; retry later");
+    let is_relay_wait =
+        request.method() == axum::http::Method::POST && request.uri().path() == "/v1/relay/wait";
+    let _permit = if is_relay_wait {
+        let Some(permit) = service.gateway.relay_bus.try_acquire_wait_slot() else {
+            service.gateway.events.record(
+                "warn",
+                "gateway",
+                "Hub busy (wait concurrency limit reached)",
+            );
+            return error(StatusCode::SERVICE_UNAVAILABLE, "Hub is busy; retry later");
+        };
+        permit
+    } else {
+        let Ok(Ok(permit)) = tokio::time::timeout(
+            Duration::from_secs(3),
+            service.slots.clone().acquire_owned(),
+        )
+        .await
+        else {
+            service.gateway.events.record(
+                "warn",
+                "gateway",
+                "Hub busy (concurrency limit reached)",
+            );
+            return error(StatusCode::SERVICE_UNAVAILABLE, "Hub is busy; retry later");
+        };
+        permit
     };
     let path = request.uri().path().to_owned();
     if allow_lan_admin
@@ -1909,22 +1939,27 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         .and_then(|s| s.strip_prefix("Bearer "))
         .map(str::to_owned);
     let directory = service.directory.clone();
-    let authorized = tokio::task::spawn_blocking(move || -> Result<(Option<String>, bool)> {
-        let mut store = Store::open(&directory)?;
-        if !store.network_enabled()? {
-            return Err("local connections are disabled".into());
-        }
-        let paused = store.is_paused()?;
-        if pairing {
-            Ok((None, paused))
-        } else {
-            Ok((store.authorize(token.as_deref().unwrap_or(""))?, paused))
-        }
-    })
-    .await;
-    let (vault, hub_is_paused) = match authorized {
-        Ok(Ok((v, p))) if pairing || v.is_some() => (v, p),
-        Ok(Ok((None, _))) => {
+    let authorized =
+        tokio::task::spawn_blocking(move || -> Result<(Option<Store>, Option<String>, bool)> {
+            let mut store = Store::open(&directory)?;
+            if !store.network_enabled()? {
+                return Err("local connections are disabled".into());
+            }
+            let paused = store.is_paused()?;
+            let vault = if pairing {
+                None
+            } else {
+                store.authorize(token.as_deref().unwrap_or(""))?
+            };
+            // Drop the SQLite handle immediately for long-polling /v1/relay/wait so sleeping
+            // waiters hold zero open database connections.
+            let reusable_store = if is_relay_wait { None } else { Some(store) };
+            Ok((reusable_store, vault, paused))
+        })
+        .await;
+    let (reusable_store, vault, hub_is_paused) = match authorized {
+        Ok(Ok((s, v, p))) if pairing || v.is_some() => (s, v, p),
+        Ok(Ok((_, None, _))) => {
             service.gateway.events.record(
                 "warn",
                 "auth",
@@ -2017,45 +2052,49 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
             return resp;
         }
     }
-    let bytes = match tokio::time::timeout(
-        Duration::from_secs(30),
-        to_bytes(request.into_body(), limit),
-    )
-    .await
-    {
-        Ok(Ok(b)) => b,
-        Ok(Err(err)) => {
-            let mut cursor: Option<&(dyn std::error::Error + 'static)> = Some(&err);
-            let mut oversized = false;
-            while let Some(e) = cursor {
-                if e.to_string()
-                    .to_ascii_lowercase()
-                    .contains("length limit exceeded")
-                {
-                    oversized = true;
-                    break;
+    let bytes = if method == axum::http::Method::GET {
+        axum::body::Bytes::new()
+    } else {
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            to_bytes(request.into_body(), limit),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(err)) => {
+                let mut cursor: Option<&(dyn std::error::Error + 'static)> = Some(&err);
+                let mut oversized = false;
+                while let Some(e) = cursor {
+                    if e.to_string()
+                        .to_ascii_lowercase()
+                        .contains("length limit exceeded")
+                    {
+                        oversized = true;
+                        break;
+                    }
+                    cursor = e.source();
                 }
-                cursor = e.source();
-            }
-            if oversized {
+                if oversized {
+                    return coded_error(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "payload_too_large",
+                        "request too large",
+                    );
+                }
                 return coded_error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "payload_too_large",
-                    "request too large",
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "incomplete or invalid request body",
                 );
             }
-            return coded_error(
-                StatusCode::BAD_REQUEST,
-                "invalid_request",
-                "incomplete or invalid request body",
-            );
-        }
-        Err(_) => {
-            return coded_error(
-                StatusCode::REQUEST_TIMEOUT,
-                "request_timeout",
-                "request body read timed out",
-            );
+            Err(_) => {
+                return coded_error(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "request_timeout",
+                    "request body read timed out",
+                );
+            }
         }
     };
     if method == axum::http::Method::POST && path == "/v1/relay/wait" {
@@ -2174,7 +2213,10 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
     let gateway = service.gateway.clone();
     let tenant_quota_bytes = service.tenant_quota_bytes;
     let result = tokio::task::spawn_blocking(move || -> Result<Response> {
-        let mut store = Store::open(&directory)?;
+        let mut store = match reusable_store {
+            Some(store) => store,
+            None => Store::open(&directory)?,
+        };
         if !store.network_enabled()? {
             return Ok(coded_error(
                 StatusCode::FORBIDDEN,
@@ -3888,5 +3930,102 @@ mod tests {
             "expected entitlement_changed event before close"
         );
         server.abort();
+    }
+
+    #[test]
+    fn relay_event_bus_evicts_oldest_generation_without_clearing_recent_channels() {
+        let bus = RelayEventBus::default();
+        for i in 0..(MAX_RECENT_CHANNELS + 50) {
+            let ch = format!("{i:064x}");
+            bus.notify(&ch);
+        }
+        // Oldest 50 channels were evicted; the newest MAX_RECENT_CHANNELS remain intact.
+        let oldest = format!("{:064x}", 0usize);
+        let evicted_edge = format!("{:064x}", 49usize);
+        let kept_edge = format!("{:064x}", 50usize);
+        let newest = format!("{:064x}", MAX_RECENT_CHANNELS + 49);
+        assert!(bus.changed_since(&[oldest, evicted_edge], 0).is_empty());
+        assert_eq!(
+            bus.changed_since(&[kept_edge.clone(), newest.clone()], 0),
+            vec![kept_edge, newest]
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_wait_uses_dedicated_slots_and_does_not_starve_normal_http_requests() {
+        let (dir, mut service) = test_service();
+        let mut store = Store::open(dir.path()).unwrap();
+        store.set_network_enabled(true).unwrap();
+        let token = "b".repeat(64);
+        let (invitation, _) = store.create_pairing().unwrap();
+        let _vault = store
+            .pair(PairRequest {
+                invitation,
+                name: "Phone".into(),
+                token: token.clone(),
+            })
+            .unwrap();
+        drop(store);
+
+        // Tight normal-request concurrency limit (1 slot) to prove /v1/relay/wait does not consume it.
+        service.slots = Arc::new(Semaphore::new(1));
+        let channel = "a".repeat(64);
+
+        // Hold 3 concurrent /v1/relay/wait long-polls in flight.
+        let mut waiters = Vec::new();
+        for _ in 0..3 {
+            let svc = service.clone();
+            let ch = channel.clone();
+            let tok = token.clone();
+            waiters.push(tokio::spawn(async move {
+                let req = Request::builder()
+                    .method(axum::http::Method::POST)
+                    .uri("/v1/relay/wait")
+                    .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "channels": [ch],
+                            "since": 0,
+                            "timeout_ms": 2_000
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+                handle_inner(svc, req, false).await
+            }));
+        }
+
+        // Wait until all 3 wait_slots are occupied.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while service.gateway.relay_bus.wait_slots.available_permits() != MAX_WAIT_CLIENTS - 3 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected 3 active wait permits"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Normal service.slots permit must still be 100% available!
+        assert_eq!(service.slots.available_permits(), 1);
+
+        let normal_req = Request::builder()
+            .method(axum::http::Method::GET)
+            .uri("/v1/backups")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let normal_resp = handle_inner(service.clone(), normal_req, false).await;
+        assert_eq!(normal_resp.status(), StatusCode::OK);
+
+        // Wake the waiters immediately by notifying the channel.
+        service.gateway.relay_bus.notify(&channel);
+        for waiter in waiters {
+            let resp = waiter.await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        assert_eq!(
+            service.gateway.relay_bus.wait_slots.available_permits(),
+            MAX_WAIT_CLIENTS
+        );
     }
 }

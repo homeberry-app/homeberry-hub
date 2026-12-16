@@ -37,8 +37,8 @@ const MAGIC: &[u8; 8] = b"PRLY0001";
 const ROLE_HUB: u8 = 1;
 const READY: u8 = 1;
 const MATCHED: u8 = 2;
-const WORKER_COUNT: usize = 4;
-const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const WORKER_COUNT: usize = 12;
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const STREAM_LIFETIME: Duration = Duration::from_secs(600);
 const MAX_BYTES_PER_DIRECTION: u64 = 128 * 1024 * 1024;
 
