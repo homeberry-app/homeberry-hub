@@ -41,6 +41,10 @@ pub use homeberry_sync_relay::presence::PresenceHub;
 const MAX_WS_CLIENTS: usize = 256;
 const MAX_WS_CHANNELS: usize = 256;
 const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
+const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(65);
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const BODY_REPEAT_WINDOW: Duration = Duration::from_secs(300);
 const BODY_REPEAT_MAX_HITS: usize = 4;
 const BODY_REPEAT_MAX_ENTRIES: usize = 512;
@@ -422,27 +426,58 @@ enum StreamClientFrame {
     Ping,
 }
 
+async fn send_ws_with_timeout(socket: &mut WebSocket, msg: Message, timeout: Duration) -> bool {
+    matches!(
+        tokio::time::timeout(timeout, socket.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn handle_stream_socket(
+    socket: WebSocket,
+    service: Service,
+    vault_id: String,
+    ws_permit: OwnedSemaphorePermit,
+) {
+    handle_stream_socket_with_timeouts(
+        socket,
+        service,
+        vault_id,
+        ws_permit,
+        WS_KEEPALIVE_INTERVAL,
+        WS_IDLE_TIMEOUT,
+        WS_SEND_TIMEOUT,
+    )
+    .await;
+}
+
+async fn handle_stream_socket_with_timeouts(
     mut socket: WebSocket,
     service: Service,
     vault_id: String,
     _ws_permit: OwnedSemaphorePermit,
+    keepalive_interval: Duration,
+    idle_timeout: Duration,
+    send_timeout: Duration,
 ) {
     let bus = service.gateway.relay_bus.clone();
     let client_id = bus.alloc_client_id();
     let mut rx = bus.subscribe();
     let mut subscribed: HashSet<String> = HashSet::new();
-    let mut keepalive = tokio::time::interval(Duration::from_secs(25));
+    let mut keepalive = tokio::time::interval(keepalive_interval);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // First tick fires immediately; consume it so pings start at +25s.
+    // First tick fires immediately; consume it so pings start at +keepalive_interval.
     keepalive.tick().await;
     let mut auth_check_ticks: u32 = 0;
+    let mut last_activity = tokio::time::Instant::now();
 
     loop {
+        let idle_deadline = last_activity + idle_timeout;
         tokio::select! {
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        last_activity = tokio::time::Instant::now();
                         let Ok(frame) = serde_json::from_str::<StreamClientFrame>(&text) else {
                             continue;
                         };
@@ -451,12 +486,18 @@ async fn handle_stream_socket(
                                 if channels.len() > MAX_WS_CHANNELS
                                     || !channels.iter().all(|c| valid_hex_channel(c))
                                 {
-                                    let _ = socket.send(Message::Text(
-                                        serde_json::json!({
-                                            "type": "error",
-                                            "message": "invalid channel list"
-                                        }).to_string().into()
-                                    )).await;
+                                    if !send_ws_with_timeout(
+                                        &mut socket,
+                                        Message::Text(
+                                            serde_json::json!({
+                                                "type": "error",
+                                                "message": "invalid channel list"
+                                            }).to_string().into()
+                                        ),
+                                        send_timeout,
+                                    ).await {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 subscribed = channels.iter().map(|c| c.to_ascii_lowercase()).collect();
@@ -469,7 +510,11 @@ async fn handle_stream_socket(
                                     "generation": bus.current_generation(),
                                     "changed": changed,
                                 });
-                                if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+                                if !send_ws_with_timeout(
+                                    &mut socket,
+                                    Message::Text(reply.to_string().into()),
+                                    send_timeout,
+                                ).await {
                                     break;
                                 }
                             }
@@ -480,31 +525,46 @@ async fn handle_stream_socket(
                                     || payload.len() > MAX_WS_PAYLOAD_BYTES
                                     || !digest(capability.as_bytes()).eq_ignore_ascii_case(&normalized)
                                 {
-                                    let _ = socket.send(Message::Text(
-                                        serde_json::json!({
-                                            "type": "error",
-                                            "message": "invalid publish frame"
-                                        }).to_string().into()
-                                    )).await;
+                                    if !send_ws_with_timeout(
+                                        &mut socket,
+                                        Message::Text(
+                                            serde_json::json!({
+                                                "type": "error",
+                                                "message": "invalid publish frame"
+                                            }).to_string().into()
+                                        ),
+                                        send_timeout,
+                                    ).await {
+                                        break;
+                                    }
                                     continue;
                                 }
                                 bus.publish(&normalized, client_id, payload);
                             }
                             StreamClientFrame::Ping => {
-                                if socket.send(Message::Text(r#"{"type":"pong"}"#.into())).await.is_err() {
+                                if !send_ws_with_timeout(
+                                    &mut socket,
+                                    Message::Text(r#"{"type":"pong"}"#.into()),
+                                    send_timeout,
+                                ).await {
                                     break;
                                 }
                             }
                         }
                     }
                     Some(Ok(Message::Ping(data))) => {
-                        if socket.send(Message::Pong(data)).await.is_err() {
+                        last_activity = tokio::time::Instant::now();
+                        if !send_ws_with_timeout(&mut socket, Message::Pong(data), send_timeout).await {
                             break;
                         }
                     }
-                    Some(Ok(Message::Pong(_))) => {}
+                    Some(Ok(Message::Pong(_))) => {
+                        last_activity = tokio::time::Instant::now();
+                    }
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(Message::Binary(_))) => {}
+                    Some(Ok(Message::Binary(_))) => {
+                        last_activity = tokio::time::Instant::now();
+                    }
                 }
             }
             event = rx.recv() => {
@@ -516,9 +576,13 @@ async fn handle_stream_socket(
                                     "type": "hub_paused",
                                     "paused": paused,
                                 });
-                                let _ = socket.send(Message::Text(msg.to_string().into())).await;
-                                if paused {
-                                    let _ = socket.send(Message::Close(None)).await;
+                                let sent = send_ws_with_timeout(
+                                    &mut socket,
+                                    Message::Text(msg.to_string().into()),
+                                    send_timeout,
+                                ).await;
+                                if paused || !sent {
+                                    let _ = send_ws_with_timeout(&mut socket, Message::Close(None), WS_CLOSE_TIMEOUT).await;
                                     break;
                                 }
                                 continue;
@@ -534,8 +598,12 @@ async fn handle_stream_socket(
                                     "access_state": access_state,
                                     "grace_until": grace_until,
                                 });
-                                let _ = socket.send(Message::Text(msg.to_string().into())).await;
-                                let _ = socket.send(Message::Close(None)).await;
+                                let _ = send_ws_with_timeout(
+                                    &mut socket,
+                                    Message::Text(msg.to_string().into()),
+                                    send_timeout,
+                                ).await;
+                                let _ = send_ws_with_timeout(&mut socket, Message::Close(None), WS_CLOSE_TIMEOUT).await;
                                 break;
                             }
                             RelayEventKind::DeviceRevoked { vault_id: target } => {
@@ -545,9 +613,12 @@ async fn handle_stream_socket(
                                         "code": "device_revoked",
                                         "error": "Device access was revoked.",
                                     });
-                                    let _ =
-                                        socket.send(Message::Text(msg.to_string().into())).await;
-                                    let _ = socket.send(Message::Close(None)).await;
+                                    let _ = send_ws_with_timeout(
+                                        &mut socket,
+                                        Message::Text(msg.to_string().into()),
+                                        send_timeout,
+                                    ).await;
+                                    let _ = send_ws_with_timeout(&mut socket, Message::Close(None), WS_CLOSE_TIMEOUT).await;
                                     break;
                                 }
                                 continue;
@@ -561,8 +632,11 @@ async fn handle_stream_socket(
                                     "channel": notice.channel,
                                     "generation": generation,
                                 });
-                                if socket.send(Message::Text(msg.to_string().into())).await.is_err()
-                                {
+                                if !send_ws_with_timeout(
+                                    &mut socket,
+                                    Message::Text(msg.to_string().into()),
+                                    send_timeout,
+                                ).await {
                                     break;
                                 }
                             }
@@ -575,8 +649,11 @@ async fn handle_stream_socket(
                                     "channel": notice.channel,
                                     "payload": payload,
                                 });
-                                if socket.send(Message::Text(msg.to_string().into())).await.is_err()
-                                {
+                                if !send_ws_with_timeout(
+                                    &mut socket,
+                                    Message::Text(msg.to_string().into()),
+                                    send_timeout,
+                                ).await {
                                     break;
                                 }
                             }
@@ -587,28 +664,47 @@ async fn handle_stream_socket(
                             "type": "resync",
                             "generation": bus.current_generation(),
                         });
-                        if socket.send(Message::Text(msg.to_string().into())).await.is_err() {
+                        if !send_ws_with_timeout(
+                            &mut socket,
+                            Message::Text(msg.to_string().into()),
+                            send_timeout,
+                        ).await {
                             break;
                         }
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                let _ = send_ws_with_timeout(&mut socket, Message::Close(None), WS_CLOSE_TIMEOUT).await;
+                break;
+            }
             _ = keepalive.tick() => {
                 auth_check_ticks = auth_check_ticks.wrapping_add(1);
                 if auth_check_ticks.is_multiple_of(2) {
-                    if let Some(ref checker) = service.access_checker
-                        && let Err(denied) = checker()
-                    {
-                        let msg = serde_json::json!({
-                            "type": "entitlement_changed",
-                            "code": denied.code,
-                            "access_state": denied.access_state,
-                            "grace_until": denied.grace_until,
-                        });
-                        let _ = socket.send(Message::Text(msg.to_string().into())).await;
-                        let _ = socket.send(Message::Close(None)).await;
-                        break;
+                    if let Some(checker) = service.access_checker.clone() {
+                        match tokio::task::spawn_blocking(move || checker()).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(denied)) => {
+                                let msg = serde_json::json!({
+                                    "type": "entitlement_changed",
+                                    "code": denied.code,
+                                    "access_state": denied.access_state,
+                                    "grace_until": denied.grace_until,
+                                });
+                                let _ = send_ws_with_timeout(
+                                    &mut socket,
+                                    Message::Text(msg.to_string().into()),
+                                    send_timeout,
+                                ).await;
+                                let _ = send_ws_with_timeout(&mut socket, Message::Close(None), WS_CLOSE_TIMEOUT).await;
+                                break;
+                            }
+                            Err(_) => {
+                                let _ = send_ws_with_timeout(&mut socket, Message::Close(None), WS_CLOSE_TIMEOUT).await;
+                                break;
+                            }
+                        }
                     }
                     let directory = service.directory.clone();
                     let vault = vault_id.clone();
@@ -623,11 +719,11 @@ async fn handle_stream_socket(
                     .await
                     .unwrap_or(false);
                     if !still_active {
-                        let _ = socket.send(Message::Close(None)).await;
+                        let _ = send_ws_with_timeout(&mut socket, Message::Close(None), WS_CLOSE_TIMEOUT).await;
                         break;
                     }
                 }
-                if socket.send(Message::Ping(Vec::new().into())).await.is_err() {
+                if !send_ws_with_timeout(&mut socket, Message::Ping(Vec::new().into()), send_timeout).await {
                     break;
                 }
             }
@@ -3608,5 +3704,189 @@ mod tests {
                 assert_eq!(body["code"], "rate_limited");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn websocket_stream_reaps_silent_zombie_socket_and_releases_slot() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let (dir, service) = test_service();
+        let mut store = Store::open(dir.path()).unwrap();
+        let (secret, _) = store.create_pairing().unwrap();
+        let token = "1".repeat(64);
+        let vault_id = store
+            .pair(PairRequest {
+                invitation: secret,
+                token: token.clone(),
+                name: "Zombie Phone".into(),
+            })
+            .unwrap();
+        drop(store);
+
+        let svc_for_route = service.clone();
+        let vault_for_route = vault_id.clone();
+        let app = Router::new().route(
+            "/v1/stream",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let svc = svc_for_route.clone();
+                let vid = vault_for_route.clone();
+                async move {
+                    let permit = svc.gateway.relay_bus.try_acquire_ws_slot().unwrap();
+                    ws.on_upgrade(move |socket| {
+                        handle_stream_socket_with_timeouts(
+                            socket,
+                            svc,
+                            vid,
+                            permit,
+                            Duration::from_millis(40),
+                            Duration::from_millis(140),
+                            Duration::from_secs(1),
+                        )
+                    })
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Connect using a raw TCP stream after manual WebSocket upgrade so nothing auto-replies Pong.
+        let req = format!("ws://{addr}/v1/stream")
+            .into_client_request()
+            .unwrap();
+        let (ws_stream, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        // Hold the socket open without polling/reading (so no Pong or frames are ever sent).
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            service.gateway.relay_bus.ws_slots.available_permits(),
+            MAX_WS_CLIENTS - 1
+        );
+
+        // Wait past the 140ms idle deadline; the server must drop the zombie socket and release its slot.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while service.gateway.relay_bus.ws_slots.available_permits() != MAX_WS_CLIENTS {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "silent zombie WebSocket was not reaped after idle_timeout"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        drop(ws_stream);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn websocket_stream_access_checker_runs_on_blocking_pool_and_closes_on_denial() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::{Message as WsMsg, client::IntoClientRequest};
+
+        let (dir, mut service) = test_service();
+        let mut store = Store::open(dir.path()).unwrap();
+        let (secret, _) = store.create_pairing().unwrap();
+        let token = "2".repeat(64);
+        let vault_id = store
+            .pair(PairRequest {
+                invitation: secret,
+                token: token.clone(),
+                name: "Cloud Phone".into(),
+            })
+            .unwrap();
+        drop(store);
+
+        let worker_thread_id = std::thread::current().id();
+        let checker_ran_off_worker = Arc::new(AtomicBool::new(false));
+        let ran_flag = Arc::clone(&checker_ran_off_worker);
+        let checker_started = Arc::new(tokio::sync::Notify::new());
+        let started_notify = Arc::clone(&checker_started);
+        service.access_checker = Some(Arc::new(move || {
+            ran_flag.store(
+                std::thread::current().id() != worker_thread_id,
+                Ordering::SeqCst,
+            );
+            started_notify.notify_one();
+            std::thread::sleep(Duration::from_millis(120));
+            Err(AccessDeniedInfo {
+                code: "subscription_grace_readonly",
+                access_state: "grace_readonly",
+                grace_until: Some(1_800_000_000),
+                error: "Cloud Hub subscription expired.",
+            })
+        }));
+
+        let svc_for_route = service.clone();
+        let vault_for_route = vault_id.clone();
+        let app = Router::new().route(
+            "/v1/stream",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let svc = svc_for_route.clone();
+                let vid = vault_for_route.clone();
+                async move {
+                    let permit = svc.gateway.relay_bus.try_acquire_ws_slot().unwrap();
+                    ws.on_upgrade(move |socket| {
+                        handle_stream_socket_with_timeouts(
+                            socket,
+                            svc,
+                            vid,
+                            permit,
+                            Duration::from_millis(40),
+                            Duration::from_secs(5),
+                            Duration::from_secs(2),
+                        )
+                    })
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let req = format!("ws://{addr}/v1/stream")
+            .into_client_request()
+            .unwrap();
+        let (mut ws_stream, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+        // Wait until access_checker starts its 120ms sleep, then verify the single Tokio worker
+        // remains responsive (a 15ms async sleep finishes well before the 120ms blocking call).
+        tokio::time::timeout(Duration::from_secs(2), checker_started.notified())
+            .await
+            .unwrap();
+        let tick_start = tokio::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(
+            tick_start.elapsed() < Duration::from_millis(90),
+            "blocking access_checker stalled the Tokio async worker thread ({:?})",
+            tick_start.elapsed()
+        );
+        assert!(
+            checker_ran_off_worker.load(Ordering::SeqCst),
+            "access_checker must execute on the blocking thread pool"
+        );
+
+        // Expect entitlement_changed frame followed by Close.
+        let mut saw_entitlement = false;
+        while let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_secs(2), ws_stream.next()).await
+        {
+            if let WsMsg::Text(text) = frame {
+                let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+                if json["type"] == "entitlement_changed" {
+                    assert_eq!(json["code"], "subscription_grace_readonly");
+                    saw_entitlement = true;
+                }
+            } else if matches!(frame, WsMsg::Close(_)) {
+                break;
+            }
+        }
+        assert!(
+            saw_entitlement,
+            "expected entitlement_changed event before close"
+        );
+        server.abort();
     }
 }

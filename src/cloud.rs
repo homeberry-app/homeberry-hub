@@ -4042,8 +4042,8 @@ pub fn cloud_router(state: CloudState) -> Router {
 pub fn run_serve_cloud() -> Result<()> {
     let config = CloudConfig::from_env()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(8)
+        .worker_threads(4)
+        .max_blocking_threads(32)
         .enable_all()
         .build()?;
     runtime.block_on(async move {
