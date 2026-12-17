@@ -2243,7 +2243,7 @@ async fn handle_inner(service: Service, request: Request, allow_lan_admin: bool)
         }
         let paused = store.is_paused()?;
         let allowed_while_paused = (method == axum::http::Method::POST
-            && path == "/v1/manage/paused")
+            && (path == "/v1/manage/paused" || path == "/v1/manage/pairing"))
             || (method == axum::http::Method::GET
                 && (path == "/v1/backups"
                     || path.starts_with("/v1/backups/")
@@ -3534,6 +3534,26 @@ mod tests {
             serde_json::from_slice(&to_bytes(backups_res.into_body(), 4096).await.unwrap())
                 .unwrap();
         assert_eq!(backups_body["paused"], true);
+
+        // POST /v1/manage/pairing remains allowed while paused so device-link handoffs
+        // can transfer paused Hubs cleanly without leaking tokens or resuming sync.
+        let pairing_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/v1/manage/pairing")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Body::from("{}"))
+            .unwrap();
+        let pairing_res = handle(State(service.clone()), pairing_req).await;
+        assert_eq!(pairing_res.status(), StatusCode::OK);
+        let pairing_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(pairing_res.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert!(
+            pairing_body["code"]
+                .as_str()
+                .is_some_and(|code| !code.is_empty()),
+            "paused Hub should still mint single-use pairing handoff codes"
+        );
 
         // Relay routes and stream upgrade return 503 with code=hub_paused
         let relay_req = Request::builder()
