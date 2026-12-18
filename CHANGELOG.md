@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.0] - 2026-12-18
+
+### Added
+- Multi-tenant zero-knowledge Cloud Hub mode (`serve-cloud`, `Dockerfile.cloud`) with Apple OAuth, StoreKit 2 JWS entitlement verification, tenant dashboard, and encrypted vault export.
+- Multiplexed zero-knowledge WebSocket stream (`/v1/stream`) for real-time Hub sync and presence, plus cross-device `RelayEventBus` delivery across distinct device vaults.
+- Native bearer-auth Hub management endpoints (`/v1/manage/*`) including `apple_linked` overview status and `homeberry-cloud:v1` enrollment approval codes.
+- Hub-wide pause state with instant WebSocket propagation and `503` enforcement while keeping `POST /v1/manage/pairing` open for device-link handoffs.
+- Relay body egress circuit breaker, `ETag`/`304` support, and configurable RAM limits.
+- Installable AAIF agent skill for Homeberry Hub (`skills/`).
+
+### Changed
+- Pointed the default relay API URL to `https://relay.homeberry.app`.
+- Raised WebSocket and relay/wait channel capacity to 256 for larger households.
+- Hardened relay connector concurrency, wait slots, event bus eviction, Store reuse, WebSocket stream zombie reaping, blocking access checks, Cloud Hub Tokio sizing, ASSN v2 webhooks, and SQLite/quota safety.
+- Preserved active access when linking an invite-provisioned Cloud Hub to an Apple Account.
+- Updated embedded web UI bundle (`web/app.js`, `web/app.css`) with paused-backup pairing messaging, URL path-segment encoding fixes, and modularized dashboard components.
+
 ## [0.2.1] - 2026-12-03
 
 ### Added
