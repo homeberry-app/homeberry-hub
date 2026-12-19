@@ -23,6 +23,7 @@ tiny_http = "0.12"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 hmac = "0.12"
 hyper-util = { version = "0.1", features = ["tokio"] }
 axum-server = { version = "0.8", features = ["tls-rustls"] }

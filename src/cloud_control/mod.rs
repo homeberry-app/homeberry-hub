@@ -15,13 +15,15 @@ mod sessions;
 #[cfg(test)]
 mod tests;
 
+pub use hubs::resolve_shared_quota_bytes;
 #[cfg(test)]
 pub use models::GRACE_PERIOD_SECONDS;
+#[allow(unused_imports)]
 pub use models::{
     AccountEntitlement, CloudAccount, CloudHubRecord, CloudSessionInfo, DEFAULT_HUB_QUOTA_BYTES,
     DEFAULT_WEBHOOK_LEEWAY_SECONDS, DeletedAccountRecord, EntitlementStatus, HubRole,
-    MAX_HUBS_PER_ACCOUNT, SubscriptionApplyStatus, SubscriptionEvent, TenantPolicySnapshot,
-    TenantWriteAccess,
+    MAX_HUBS_PER_ACCOUNT, MAX_MEMBERS_PER_HUB, MAX_PENDING_INVITES_PER_HUB,
+    SubscriptionApplyStatus, SubscriptionEvent, TenantPolicySnapshot, TenantWriteAccess,
 };
 
 use diesel::{Connection, RunQueryDsl, SqliteConnection, connection::SimpleConnection};
@@ -96,151 +98,159 @@ impl ControlStore {
                     if current_version >= CONTROL_SCHEMA_VERSION {
                         return Ok(());
                     }
-                    for ddl in [
-                        "CREATE TABLE IF NOT EXISTS accounts (
-                            id TEXT PRIMARY KEY,
-                            display_name TEXT NOT NULL,
-                            email_hint TEXT,
-                            created_at INTEGER NOT NULL
-                        );",
-                        "CREATE TABLE IF NOT EXISTS oauth_identities (
-                            provider TEXT NOT NULL,
-                            subject_hash TEXT NOT NULL,
-                            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-                            created_at INTEGER NOT NULL,
-                            PRIMARY KEY (provider, subject_hash)
-                        );",
-                        "CREATE TABLE IF NOT EXISTS account_entitlements (
-                            account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
-                            status TEXT NOT NULL,
-                            source TEXT NOT NULL,
-                            original_transaction_id_hash TEXT,
-                            expires_at INTEGER,
-                            grace_until INTEGER,
-                            updated_at INTEGER NOT NULL,
-                            billing_grace_until INTEGER,
-                            revoked_at INTEGER,
-                            in_billing_retry INTEGER NOT NULL DEFAULT 0,
-                            auto_renew_enabled INTEGER NOT NULL DEFAULT 1,
-                            last_event_signed_ms INTEGER NOT NULL DEFAULT 0,
-                            ownership_type TEXT
-                        );",
-                        "CREATE TABLE IF NOT EXISTS subscription_entitlements (
-                            tx_hash TEXT PRIMARY KEY,
-                            status TEXT NOT NULL,
-                            source TEXT NOT NULL,
-                            product_id TEXT,
-                            environment TEXT,
-                            ownership_type TEXT,
-                            expires_at INTEGER,
-                            billing_grace_until INTEGER,
-                            grace_until INTEGER,
-                            revoked_at INTEGER,
-                            revocation_reason INTEGER,
-                            auto_renew_enabled INTEGER NOT NULL DEFAULT 1,
-                            in_billing_retry INTEGER NOT NULL DEFAULT 0,
-                            last_tx_signed_ms INTEGER NOT NULL DEFAULT 0,
-                            last_renewal_signed_ms INTEGER NOT NULL DEFAULT 0,
-                            last_event_signed_ms INTEGER NOT NULL DEFAULT 0,
-                            last_notification_type TEXT,
-                            updated_at INTEGER NOT NULL
-                        );",
-                        "CREATE TABLE IF NOT EXISTS apple_notifications (
-                            notification_uuid TEXT PRIMARY KEY,
-                            tx_hash TEXT,
-                            notification_type TEXT NOT NULL,
-                            subtype TEXT,
-                            signed_date_ms INTEGER NOT NULL,
-                            outcome TEXT NOT NULL,
-                            received_at INTEGER NOT NULL
-                        );",
-                        "CREATE TABLE IF NOT EXISTS hubs (
-                            tenant_id TEXT PRIMARY KEY,
-                            owner_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
-                            name TEXT NOT NULL,
-                            quota_bytes INTEGER NOT NULL,
-                            created_at INTEGER NOT NULL,
-                            storekit_tx_hash TEXT,
-                            entitlement_source TEXT,
-                            owner_vault_id TEXT
-                        );",
-                        "CREATE TABLE IF NOT EXISTS hub_memberships (
-                            tenant_id TEXT NOT NULL REFERENCES hubs(tenant_id) ON DELETE CASCADE,
-                            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-                            role TEXT NOT NULL,
-                            created_at INTEGER NOT NULL,
-                            PRIMARY KEY (tenant_id, account_id)
-                        );",
-                        "CREATE TABLE IF NOT EXISTS hub_device_links (
-                            tenant_id TEXT NOT NULL REFERENCES hubs(tenant_id) ON DELETE CASCADE,
-                            vault_id TEXT NOT NULL,
-                            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-                            created_at INTEGER NOT NULL,
-                            PRIMARY KEY (tenant_id, vault_id)
-                        );",
-                        "CREATE TABLE IF NOT EXISTS member_invites (
-                            code_hash TEXT PRIMARY KEY,
-                            tenant_id TEXT NOT NULL REFERENCES hubs(tenant_id) ON DELETE CASCADE,
-                            role TEXT NOT NULL,
-                            label TEXT NOT NULL,
-                            created_by TEXT NOT NULL,
-                            expires_at INTEGER NOT NULL,
-                            used_at INTEGER
-                        );",
-                        "CREATE TABLE IF NOT EXISTS cloud_sessions (
-                            token_hash TEXT PRIMARY KEY,
-                            account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
-                            csrf_token TEXT NOT NULL,
-                            created_at INTEGER NOT NULL,
-                            expires_at INTEGER NOT NULL
-                        );",
-                        "CREATE TABLE IF NOT EXISTS oauth_states (
-                            state TEXT PRIMARY KEY,
-                            provider TEXT NOT NULL,
-                            nonce TEXT NOT NULL,
-                            pkce_verifier TEXT NOT NULL,
-                            created_at INTEGER NOT NULL,
-                            expires_at INTEGER NOT NULL
-                        );",
-                    ] {
-                        tx.batch_execute(ddl)?;
+                    if current_version < 1 {
+                        for ddl in [
+                            "CREATE TABLE IF NOT EXISTS accounts (
+                                id TEXT PRIMARY KEY,
+                                display_name TEXT NOT NULL,
+                                email_hint TEXT,
+                                created_at INTEGER NOT NULL
+                            );",
+                            "CREATE TABLE IF NOT EXISTS oauth_identities (
+                                provider TEXT NOT NULL,
+                                subject_hash TEXT NOT NULL,
+                                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                                created_at INTEGER NOT NULL,
+                                PRIMARY KEY (provider, subject_hash)
+                            );",
+                            "CREATE TABLE IF NOT EXISTS account_entitlements (
+                                account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+                                status TEXT NOT NULL,
+                                source TEXT NOT NULL,
+                                original_transaction_id_hash TEXT,
+                                expires_at INTEGER,
+                                grace_until INTEGER,
+                                updated_at INTEGER NOT NULL,
+                                billing_grace_until INTEGER,
+                                revoked_at INTEGER,
+                                in_billing_retry INTEGER NOT NULL DEFAULT 0,
+                                auto_renew_enabled INTEGER NOT NULL DEFAULT 1,
+                                last_event_signed_ms INTEGER NOT NULL DEFAULT 0,
+                                ownership_type TEXT
+                            );",
+                            "CREATE TABLE IF NOT EXISTS subscription_entitlements (
+                                tx_hash TEXT PRIMARY KEY,
+                                status TEXT NOT NULL,
+                                source TEXT NOT NULL,
+                                product_id TEXT,
+                                environment TEXT,
+                                ownership_type TEXT,
+                                expires_at INTEGER,
+                                billing_grace_until INTEGER,
+                                grace_until INTEGER,
+                                revoked_at INTEGER,
+                                revocation_reason INTEGER,
+                                auto_renew_enabled INTEGER NOT NULL DEFAULT 1,
+                                in_billing_retry INTEGER NOT NULL DEFAULT 0,
+                                last_tx_signed_ms INTEGER NOT NULL DEFAULT 0,
+                                last_renewal_signed_ms INTEGER NOT NULL DEFAULT 0,
+                                last_event_signed_ms INTEGER NOT NULL DEFAULT 0,
+                                last_notification_type TEXT,
+                                updated_at INTEGER NOT NULL
+                            );",
+                            "CREATE TABLE IF NOT EXISTS apple_notifications (
+                                notification_uuid TEXT PRIMARY KEY,
+                                tx_hash TEXT,
+                                notification_type TEXT NOT NULL,
+                                subtype TEXT,
+                                signed_date_ms INTEGER NOT NULL,
+                                outcome TEXT NOT NULL,
+                                received_at INTEGER NOT NULL
+                            );",
+                            "CREATE TABLE IF NOT EXISTS hubs (
+                                tenant_id TEXT PRIMARY KEY,
+                                owner_account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+                                name TEXT NOT NULL,
+                                quota_bytes INTEGER NOT NULL,
+                                created_at INTEGER NOT NULL,
+                                storekit_tx_hash TEXT,
+                                entitlement_source TEXT,
+                                owner_vault_id TEXT
+                            );",
+                            "CREATE TABLE IF NOT EXISTS hub_memberships (
+                                tenant_id TEXT NOT NULL REFERENCES hubs(tenant_id) ON DELETE CASCADE,
+                                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                                role TEXT NOT NULL,
+                                created_at INTEGER NOT NULL,
+                                PRIMARY KEY (tenant_id, account_id)
+                            );",
+                            "CREATE TABLE IF NOT EXISTS hub_device_links (
+                                tenant_id TEXT NOT NULL REFERENCES hubs(tenant_id) ON DELETE CASCADE,
+                                vault_id TEXT NOT NULL,
+                                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                                created_at INTEGER NOT NULL,
+                                PRIMARY KEY (tenant_id, vault_id)
+                            );",
+                            "CREATE TABLE IF NOT EXISTS member_invites (
+                                code_hash TEXT PRIMARY KEY,
+                                tenant_id TEXT NOT NULL REFERENCES hubs(tenant_id) ON DELETE CASCADE,
+                                role TEXT NOT NULL,
+                                label TEXT NOT NULL,
+                                created_by TEXT NOT NULL,
+                                expires_at INTEGER NOT NULL,
+                                used_at INTEGER
+                            );",
+                            "CREATE TABLE IF NOT EXISTS cloud_sessions (
+                                token_hash TEXT PRIMARY KEY,
+                                account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                                csrf_token TEXT NOT NULL,
+                                created_at INTEGER NOT NULL,
+                                expires_at INTEGER NOT NULL
+                            );",
+                            "CREATE TABLE IF NOT EXISTS oauth_states (
+                                state TEXT PRIMARY KEY,
+                                provider TEXT NOT NULL,
+                                nonce TEXT NOT NULL,
+                                pkce_verifier TEXT NOT NULL,
+                                created_at INTEGER NOT NULL,
+                                expires_at INTEGER NOT NULL
+                            );",
+                        ] {
+                            tx.batch_execute(ddl)?;
+                        }
+                        // Upgrade pre-versioned tables safely in place.
+                        ensure_column(tx, "account_entitlements", "billing_grace_until", "INTEGER")?;
+                        ensure_column(tx, "account_entitlements", "revoked_at", "INTEGER")?;
+                        ensure_column(
+                            tx,
+                            "account_entitlements",
+                            "in_billing_retry",
+                            "INTEGER NOT NULL DEFAULT 0",
+                        )?;
+                        ensure_column(
+                            tx,
+                            "account_entitlements",
+                            "auto_renew_enabled",
+                            "INTEGER NOT NULL DEFAULT 1",
+                        )?;
+                        ensure_column(
+                            tx,
+                            "account_entitlements",
+                            "last_event_signed_ms",
+                            "INTEGER NOT NULL DEFAULT 0",
+                        )?;
+                        ensure_column(tx, "account_entitlements", "ownership_type", "TEXT")?;
+                        ensure_column(tx, "hubs", "entitlement_source", "TEXT")?;
+                        ensure_column(tx, "hubs", "owner_vault_id", "TEXT")?;
+                        tx.batch_execute(
+                            "UPDATE hubs
+                             SET entitlement_source = CASE
+                                 WHEN storekit_tx_hash IS NOT NULL THEN 'apple_storekit2'
+                                 ELSE 'invite'
+                             END
+                             WHERE entitlement_source IS NULL;
+                             CREATE INDEX IF NOT EXISTS idx_hubs_storekit_tx ON hubs (storekit_tx_hash);
+                             CREATE INDEX IF NOT EXISTS idx_account_ent_tx ON account_entitlements (original_transaction_id_hash);
+                             CREATE INDEX IF NOT EXISTS idx_hub_device_links_account ON hub_device_links (tenant_id, account_id);
+                             PRAGMA user_version = 1;",
+                        )?;
                     }
-                    // Upgrade pre-versioned tables safely in place.
-                    ensure_column(tx, "account_entitlements", "billing_grace_until", "INTEGER")?;
-                    ensure_column(tx, "account_entitlements", "revoked_at", "INTEGER")?;
-                    ensure_column(
-                        tx,
-                        "account_entitlements",
-                        "in_billing_retry",
-                        "INTEGER NOT NULL DEFAULT 0",
-                    )?;
-                    ensure_column(
-                        tx,
-                        "account_entitlements",
-                        "auto_renew_enabled",
-                        "INTEGER NOT NULL DEFAULT 1",
-                    )?;
-                    ensure_column(
-                        tx,
-                        "account_entitlements",
-                        "last_event_signed_ms",
-                        "INTEGER NOT NULL DEFAULT 0",
-                    )?;
-                    ensure_column(tx, "account_entitlements", "ownership_type", "TEXT")?;
-                    ensure_column(tx, "hubs", "entitlement_source", "TEXT")?;
-                    ensure_column(tx, "hubs", "owner_vault_id", "TEXT")?;
-                    tx.batch_execute(
-                        "UPDATE hubs
-                         SET entitlement_source = CASE
-                             WHEN storekit_tx_hash IS NOT NULL THEN 'apple_storekit2'
-                             ELSE 'invite'
-                         END
-                         WHERE entitlement_source IS NULL;
-                         CREATE INDEX IF NOT EXISTS idx_hubs_storekit_tx ON hubs (storekit_tx_hash);
-                         CREATE INDEX IF NOT EXISTS idx_account_ent_tx ON account_entitlements (original_transaction_id_hash);
-                         CREATE INDEX IF NOT EXISTS idx_hub_device_links_account ON hub_device_links (tenant_id, account_id);
-                         PRAGMA user_version = 1;",
-                    )?;
+                    if current_version < 2 {
+                        tx.batch_execute(
+                            "UPDATE hubs SET quota_bytes = 2147483648 WHERE quota_bytes = 5368709120;
+                             PRAGMA user_version = 2;",
+                        )?;
+                    }
                     Ok(())
                 })
             })?;

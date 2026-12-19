@@ -8,7 +8,7 @@ pub(super) use actions::{
 
 use crate::cloud_control::{
     AccountEntitlement, CloudHubRecord, ControlStore, EntitlementStatus, HubRole,
-    MAX_HUBS_PER_ACCOUNT,
+    MAX_HUBS_PER_ACCOUNT, TenantWriteAccess, resolve_shared_quota_bytes,
 };
 use axum::{
     Json,
@@ -23,7 +23,10 @@ use homeberry_hub::{
 use serde::Deserialize;
 
 use super::config::{derive_tenant_id, is_valid_tenant_id};
-use super::{CloudState, cloud_err, delete_account_json, require_session};
+use super::{
+    CloudState, access_denied_response, cloud_err, delete_account_json, rate_limited_response,
+    require_session,
+};
 
 pub(super) fn summarize_account_hubs(
     state: &CloudState,
@@ -34,22 +37,24 @@ pub(super) fn summarize_account_hubs(
     let mut out = Vec::with_capacity(hubs.len());
     for hub in hubs {
         let dir = state.tenant_dir(&hub.tenant_id);
-        let (device_count, snapshots, bytes, last_backup, accepting_backups) = if dir.is_dir() {
-            if let Ok(mut store) = Store::open(&dir)
-                && let Ok(st) = store.admin_status()
-            {
-                let devices = st["active_vaults"].as_i64().unwrap_or(0);
-                let snaps = st["snapshots"].as_i64().unwrap_or(0);
-                let b = st["bytes"].as_i64().unwrap_or(0);
-                let lb = st["last_backup"].as_str().map(ToOwned::to_owned);
-                let acc = st["config"]["accepting_backups"].as_bool().unwrap_or(true);
-                (devices, snaps, b, lb, acc)
+        let (device_count, snapshots, bytes, relay_bytes, last_backup, accepting_backups) =
+            if dir.is_dir() {
+                if let Ok(mut store) = Store::open(&dir)
+                    && let Ok(st) = store.admin_status()
+                {
+                    let devices = st["active_vaults"].as_i64().unwrap_or(0);
+                    let snaps = st["snapshots"].as_i64().unwrap_or(0);
+                    let b = st["bytes"].as_i64().unwrap_or(0);
+                    let rb = st["relay_bytes"].as_i64().unwrap_or(0);
+                    let lb = st["last_backup"].as_str().map(ToOwned::to_owned);
+                    let acc = st["config"]["accepting_backups"].as_bool().unwrap_or(true);
+                    (devices, snaps, b, rb, lb, acc)
+                } else {
+                    (0, 0, 0, 0, None, true)
+                }
             } else {
-                (0, 0, 0, None, true)
-            }
-        } else {
-            (0, 0, 0, None, true)
-        };
+                (0, 0, 0, 0, None, true)
+            };
         let endpoint = format!("{}/t/{}", state.config.public_url, hub.tenant_id);
         let write_access = control.tenant_write_access_with_leeway(
             &hub.tenant_id,
@@ -68,6 +73,8 @@ pub(super) fn summarize_account_hubs(
             "device_count": device_count,
             "snapshots": snapshots,
             "bytes": bytes,
+            "relay_bytes": relay_bytes,
+            "total_bytes": bytes.saturating_add(relay_bytes),
             "last_backup": last_backup,
             "accepting_backups": accepting_backups,
             "access_state": access_state,
@@ -90,10 +97,29 @@ pub(super) async fn handle_cloud_me(State(state): State<CloudState>, request: Re
         let account = control
             .get_account(&account_id)?
             .ok_or("account not found")?;
-        let entitlement = control.evaluate_entitlement(&account_id, now_seconds())?;
+        let entitlement = control.evaluate_entitlement_with_leeway(
+            &account_id,
+            now_seconds(),
+            state_clone.config.webhook_expiry_leeway_secs,
+        )?;
         let hubs = summarize_account_hubs(&state_clone, &mut control, &account_id)?;
         let owned_count = control.count_owned_hubs(&account_id)?;
-        let total_bytes: i64 = hubs.iter().filter_map(|h| h["bytes"].as_i64()).sum();
+        let total_bytes: i64 = hubs
+            .iter()
+            .filter(|h| h["role"] == "owner")
+            .map(|h| {
+                h["bytes"]
+                    .as_i64()
+                    .unwrap_or(0)
+                    .saturating_add(h["relay_bytes"].as_i64().unwrap_or(0))
+            })
+            .sum();
+        let shared_quota_bytes = resolve_shared_quota_bytes(
+            hubs.iter()
+                .filter(|h| h["role"] == "owner")
+                .filter_map(|h| h["quota_bytes"].as_i64()),
+            state_clone.config.default_quota_bytes,
+        );
         Ok(serde_json::json!({
             "ok": true,
             "csrf_token": csrf,
@@ -102,7 +128,7 @@ pub(super) async fn handle_cloud_me(State(state): State<CloudState>, request: Re
             "owned_hub_count": owned_count,
             "max_hubs_per_account": MAX_HUBS_PER_ACCOUNT,
             "shared_bytes_used": total_bytes,
-            "shared_quota_bytes": state_clone.config.default_quota_bytes,
+            "shared_quota_bytes": shared_quota_bytes,
             "invite_enabled": !state_clone.config.invite_codes.is_empty(),
             "hubs": hubs,
         }))
@@ -156,6 +182,17 @@ pub(super) async fn handle_cloud_redeem_invite(
         Ok(s) => s,
         Err(resp) => return *resp,
     };
+    if let Err(retry_after) = lock_unpoisoned(&state.invite_limiter).check() {
+        return rate_limited_response(retry_after, "too many invite attempts; retry shortly");
+    }
+    if let Err(retry_after) =
+        lock_unpoisoned(&state.invite_account_limiter).check(&session.account_id)
+    {
+        return rate_limited_response(
+            retry_after,
+            "too many invite attempts for this account; retry shortly",
+        );
+    }
     let Ok(body) = to_bytes(request.into_body(), 2048).await else {
         return cloud_err(StatusCode::BAD_REQUEST, "invalid request body");
     };
@@ -433,14 +470,20 @@ pub(super) async fn handle_cloud_update_hub(
     if let Err(resp) = require_hub_role(&state, &session.account_id, &tenant_id, false).await {
         return *resp;
     }
+    let Some(service) = state.get_or_load_tenant_service(&tenant_id) else {
+        return cloud_err(StatusCode::NOT_FOUND, "hub not found");
+    };
+    match state.resolve_tenant_policy(&tenant_id).await {
+        Ok(Some(policy)) if policy.access.is_allowed() => {}
+        Ok(Some(policy)) => return access_denied_response(&policy.access),
+        Ok(None) => return access_denied_response(&TenantWriteAccess::Expired),
+        Err(resp) => return *resp,
+    }
     let Ok(body) = to_bytes(request.into_body(), 4096).await else {
         return cloud_err(StatusCode::BAD_REQUEST, "invalid request body");
     };
     let Ok(payload) = serde_json::from_slice::<UpdateHubPayload>(&body) else {
         return cloud_err(StatusCode::BAD_REQUEST, "invalid update payload");
-    };
-    let Some(service) = state.get_or_load_tenant_service(&tenant_id) else {
-        return cloud_err(StatusCode::NOT_FOUND, "hub not found");
     };
     let dir = service.directory.clone();
     let state_clone = state.clone();

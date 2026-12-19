@@ -97,6 +97,28 @@ impl Store {
         body: &[u8],
         tenant_quota_bytes: Option<i64>,
     ) -> Result<(RelayHead, bool)> {
+        self.relay_put_with_shared_quota(
+            vault,
+            channel,
+            secret,
+            sequence,
+            body,
+            tenant_quota_bytes,
+            0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn relay_put_with_shared_quota(
+        &mut self,
+        vault: &str,
+        channel: &str,
+        secret: &str,
+        sequence: i64,
+        body: &[u8],
+        tenant_quota_bytes: Option<i64>,
+        external_used_bytes: i64,
+    ) -> Result<(RelayHead, bool)> {
         capability(channel, secret)?;
         if body.len() > MAX_RELAY_BYTES {
             return Err(Box::new(StoreError::PayloadTooLarge {
@@ -164,7 +186,8 @@ impl Store {
                         .bind::<diesel::sql_types::Text, _>(channel)
                         .get_result::<TotalBytes>(tx)?
                         .total;
-                        let used = snap_bytes.saturating_add(other_relay_bytes);
+                        let local_used = snap_bytes.saturating_add(other_relay_bytes);
+                        let used = external_used_bytes.max(0).saturating_add(local_used);
                         if used.saturating_add(body.len() as i64) > quota {
                             return Err(Box::new(StoreError::QuotaExceeded {
                                 kind: "household_storage",

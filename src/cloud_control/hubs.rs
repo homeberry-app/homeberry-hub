@@ -5,20 +5,94 @@ use diesel::{
 use homeberry_hub::{Result, now_seconds, with_busy_retry};
 
 use super::ControlStore;
-use super::models::{CloudHubRecord, DEFAULT_HUB_QUOTA_BYTES, HubRole, MAX_HUBS_PER_ACCOUNT};
-use super::rows::{HubAccessRow, HubLinkRow, HubRow, ScalarCount, ScalarText};
+use super::models::{
+    CloudHubRecord, DEFAULT_HUB_QUOTA_BYTES, HubRole, MAX_HUBS_PER_ACCOUNT, MAX_MEMBERS_PER_HUB,
+};
+use super::rows::{HubAccessRow, HubLinkRow, HubRow, ScalarCount, ScalarOptText, ScalarText};
+
+#[derive(diesel::QueryableByName)]
+struct OwnedHubQuotaRow {
+    #[diesel(sql_type = Text)]
+    tenant_id: String,
+    #[diesel(sql_type = BigInt)]
+    quota_bytes: i64,
+}
+
+/// Resolves the shared per-account storage quota across owned Hubs:
+/// if any owned Hub has a custom `quota_bytes != DEFAULT_HUB_QUOTA_BYTES`, returns
+/// `MIN(quota_bytes)` across those custom values; otherwise returns `default_quota_bytes`.
+pub fn resolve_shared_quota_bytes(
+    hub_quotas: impl IntoIterator<Item = i64>,
+    default_quota_bytes: i64,
+) -> i64 {
+    let mut min_custom: Option<i64> = None;
+    for q in hub_quotas {
+        if q != DEFAULT_HUB_QUOTA_BYTES {
+            min_custom = Some(min_custom.map_or(q, |m| m.min(q)));
+        }
+    }
+    min_custom.unwrap_or(default_quota_bytes)
+}
 
 impl ControlStore {
     #[allow(dead_code)]
     pub fn set_hub_quota_bytes(&mut self, tenant_id: &str, quota_bytes: i64) -> Result<bool> {
         let clamped = quota_bytes.max(1024);
         with_busy_retry(|| {
-            let rows = diesel::sql_query("UPDATE hubs SET quota_bytes = ? WHERE tenant_id = ?")
-                .bind::<BigInt, _>(clamped)
-                .bind::<Text, _>(tenant_id)
-                .execute(&mut self.conn)?;
-            Ok(rows > 0)
+            self.conn
+                .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                    let owner: Option<ScalarOptText> = diesel::sql_query(
+                        "SELECT owner_account_id AS value FROM hubs WHERE tenant_id = ?",
+                    )
+                    .bind::<Text, _>(tenant_id)
+                    .get_result(tx)
+                    .optional()?;
+                    let Some(owner) = owner else {
+                        return Ok(false);
+                    };
+                    let rows = if let Some(aid) = owner.value {
+                        diesel::sql_query(
+                            "UPDATE hubs SET quota_bytes = ? WHERE owner_account_id = ?",
+                        )
+                        .bind::<BigInt, _>(clamped)
+                        .bind::<Text, _>(aid)
+                        .execute(tx)?
+                    } else {
+                        diesel::sql_query("UPDATE hubs SET quota_bytes = ? WHERE tenant_id = ?")
+                            .bind::<BigInt, _>(clamped)
+                            .bind::<Text, _>(tenant_id)
+                            .execute(tx)?
+                    };
+                    Ok(rows > 0)
+                })
         })
+    }
+
+    pub fn account_owned_quota_scope(
+        &mut self,
+        tenant_id: &str,
+        default_quota_bytes: i64,
+    ) -> Result<Option<(String, i64, Vec<String>)>> {
+        let owner: Option<ScalarOptText> =
+            diesel::sql_query("SELECT owner_account_id AS value FROM hubs WHERE tenant_id = ?")
+                .bind::<Text, _>(tenant_id)
+                .get_result(&mut self.conn)
+                .optional()?;
+        let Some(ScalarOptText {
+            value: Some(owner_id),
+        }) = owner
+        else {
+            return Ok(None);
+        };
+        let owned: Vec<OwnedHubQuotaRow> = diesel::sql_query(
+            "SELECT tenant_id, quota_bytes FROM hubs WHERE owner_account_id = ? ORDER BY created_at ASC",
+        )
+        .bind::<Text, _>(&owner_id)
+        .load(&mut self.conn)?;
+        let shared_quota =
+            resolve_shared_quota_bytes(owned.iter().map(|h| h.quota_bytes), default_quota_bytes);
+        let tids = owned.into_iter().map(|h| h.tenant_id).collect();
+        Ok(Some((owner_id, shared_quota, tids)))
     }
 
     #[allow(dead_code)]
@@ -118,15 +192,24 @@ impl ControlStore {
                                     });
                                 } else {
                                     // Another household account: preserve CoAdmin if already granted, else Member.
-                                    diesel::sql_query(
-                                        "INSERT INTO hub_memberships (tenant_id, account_id, role, created_at)
-                                         VALUES (?, ?, 'member', ?)
-                                         ON CONFLICT(tenant_id, account_id) DO NOTHING",
-                                    )
-                                    .bind::<Text, _>(tenant_id)
-                                    .bind::<Text, _>(caller_id)
-                                    .bind::<BigInt, _>(now)
-                                    .execute(tx)?;
+                                    if role_for_hub_tx(tx, caller_id, tenant_id)?.is_none() {
+                                        let member_count = count_hub_members_tx(tx, tenant_id)?;
+                                        if member_count >= MAX_MEMBERS_PER_HUB {
+                                            return Err(format!(
+                                                "Member limit reached: at most {MAX_MEMBERS_PER_HUB} members per Cloud Hub."
+                                            )
+                                            .into());
+                                        }
+                                        diesel::sql_query(
+                                            "INSERT INTO hub_memberships (tenant_id, account_id, role, created_at)
+                                             VALUES (?, ?, 'member', ?)
+                                             ON CONFLICT(tenant_id, account_id) DO NOTHING",
+                                        )
+                                        .bind::<Text, _>(tenant_id)
+                                        .bind::<Text, _>(caller_id)
+                                        .bind::<BigInt, _>(now)
+                                        .execute(tx)?;
+                                    }
                                     let actual_role = role_for_hub_tx(tx, caller_id, tenant_id)?
                                         .unwrap_or(HubRole::Member);
                                     if let Some(vid) = owner_vault_id {
@@ -165,15 +248,24 @@ impl ControlStore {
                                 .as_deref()
                                 .is_some_and(|htx| storekit_tx_hash == Some(htx));
                             if !vault_matches && !tx_matches {
-                                diesel::sql_query(
-                                    "INSERT INTO hub_memberships (tenant_id, account_id, role, created_at)
-                                     VALUES (?, ?, 'member', ?)
-                                     ON CONFLICT(tenant_id, account_id) DO NOTHING",
-                                )
-                                .bind::<Text, _>(tenant_id)
-                                .bind::<Text, _>(caller_id)
-                                .bind::<BigInt, _>(now)
-                                .execute(tx)?;
+                                if role_for_hub_tx(tx, caller_id, tenant_id)?.is_none() {
+                                    let member_count = count_hub_members_tx(tx, tenant_id)?;
+                                    if member_count >= MAX_MEMBERS_PER_HUB {
+                                        return Err(format!(
+                                            "Member limit reached: at most {MAX_MEMBERS_PER_HUB} members per Cloud Hub."
+                                        )
+                                        .into());
+                                    }
+                                    diesel::sql_query(
+                                        "INSERT INTO hub_memberships (tenant_id, account_id, role, created_at)
+                                         VALUES (?, ?, 'member', ?)
+                                         ON CONFLICT(tenant_id, account_id) DO NOTHING",
+                                    )
+                                    .bind::<Text, _>(tenant_id)
+                                    .bind::<Text, _>(caller_id)
+                                    .bind::<BigInt, _>(now)
+                                    .execute(tx)?;
+                                }
                                 if let Some(vid) = owner_vault_id {
                                     link_device_tx(tx, tenant_id, vid, caller_id, now)?;
                                 }
@@ -380,6 +472,14 @@ pub(super) fn count_owned_hubs_tx(tx: &mut SqliteConnection, account_id: &str) -
     let count: ScalarCount =
         diesel::sql_query("SELECT COUNT(*) AS value FROM hubs WHERE owner_account_id = ?")
             .bind::<Text, _>(account_id)
+            .get_result(tx)?;
+    Ok(count.value.max(0) as usize)
+}
+
+pub(super) fn count_hub_members_tx(tx: &mut SqliteConnection, tenant_id: &str) -> Result<usize> {
+    let count: ScalarCount =
+        diesel::sql_query("SELECT COUNT(*) AS value FROM hub_memberships WHERE tenant_id = ?")
+            .bind::<Text, _>(tenant_id)
             .get_result(tx)?;
     Ok(count.value.max(0) as usize)
 }

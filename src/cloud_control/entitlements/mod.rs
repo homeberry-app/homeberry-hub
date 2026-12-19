@@ -275,6 +275,7 @@ impl ControlStore {
         })
     }
 
+    #[allow(dead_code)]
     pub fn evaluate_entitlement(
         &mut self,
         account_id: &str,

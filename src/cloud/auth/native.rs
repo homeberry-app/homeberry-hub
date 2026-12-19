@@ -20,7 +20,9 @@ use crate::cloud::apple_jws::{
 };
 use crate::cloud::config::{derive_tenant_id, is_valid_tenant_id};
 use crate::cloud::hubs::summarize_account_hubs;
-use crate::cloud::{CloudState, cloud_coded_err, cloud_err, delete_account_json};
+use crate::cloud::{
+    CloudState, cloud_coded_err, cloud_err, delete_account_json, rate_limited_response,
+};
 
 #[derive(Deserialize)]
 pub(in crate::cloud) struct AppleNativeAuthRequest {
@@ -49,6 +51,12 @@ pub(in crate::cloud) async fn handle_apple_native_auth(
     State(state): State<CloudState>,
     Json(req): Json<AppleNativeAuthRequest>,
 ) -> Response {
+    if let Err(retry_after) = lock_unpoisoned(&state.auth_limiter).check() {
+        return rate_limited_response(
+            retry_after,
+            "too many authentication requests; retry shortly",
+        );
+    }
     let Ok(identity) = state
         .apple_oauth
         .verify_id_token(&req.identity_token, req.nonce.as_deref())
@@ -317,6 +325,9 @@ pub(in crate::cloud) async fn handle_native_create_hub(
     State(state): State<CloudState>,
     Json(req): Json<NativeCreateHubRequest>,
 ) -> Response {
+    if let Err(retry_after) = lock_unpoisoned(&state.hub_create_limiter).check() {
+        return rate_limited_response(retry_after, "too many hub creation requests; retry shortly");
+    }
     let Ok(identity) = state
         .apple_oauth
         .verify_id_token(&req.identity_token, req.nonce.as_deref())
@@ -356,103 +367,111 @@ pub(in crate::cloud) async fn handle_native_create_hub(
     let state_clone = state.clone();
     let leeway = state.config.webhook_expiry_leeway_secs;
 
-    let result = tokio::task::spawn_blocking(move || -> Result<(CloudHubRecord, String)> {
-        let _guard = lock_unpoisoned(&state_clone.bootstrap_lock);
-        let mut control = state_clone.open_control()?;
-        let now = now_seconds();
-        let account = control.upsert_oauth_account(
-            &identity.provider,
-            &identity.subject,
-            None,
-            identity.email_hint.as_deref(),
-        )?;
-        let mut tx_hash_opt: Option<String> = None;
-        if is_admin {
-            control.set_entitlement(
-                &account.id,
-                EntitlementStatus::Active,
-                "admin_allowlist",
+    let result =
+        tokio::task::spawn_blocking(move || -> Result<(CloudHubRecord, String, Vec<String>)> {
+            let _guard = lock_unpoisoned(&state_clone.bootstrap_lock);
+            let mut control = state_clone.open_control()?;
+            let now = now_seconds();
+            let mut affected_tenants: Vec<String> = Vec::new();
+            let account = control.upsert_oauth_account(
+                &identity.provider,
+                &identity.subject,
                 None,
-                None,
+                identity.email_hint.as_deref(),
             )?;
-        } else if let Some(ref tx) = verified_tx {
-            let event = transaction_to_subscription_event(tx, now_secs);
-            let tx_hash = event.tx_hash.clone();
-            let _ = control.apply_subscription_event(event, now, leeway)?;
-            let _ = control.bind_account_to_subscription(&account.id, &tx_hash, now, leeway)?;
-            tx_hash_opt = Some(tx_hash);
-        } else if invite_valid {
-            control.set_entitlement(
-                &account.id,
-                EntitlementStatus::Active,
-                "invite",
-                None,
-                None,
+            let mut tx_hash_opt: Option<String> = None;
+            if is_admin {
+                control.set_entitlement(
+                    &account.id,
+                    EntitlementStatus::Active,
+                    "admin_allowlist",
+                    None,
+                    None,
+                )?;
+            } else if let Some(ref tx) = verified_tx {
+                let event = transaction_to_subscription_event(tx, now_secs);
+                let tx_hash = event.tx_hash.clone();
+                let outcome = control.apply_subscription_event(event, now, leeway)?;
+                affected_tenants.extend(outcome.affected_tenants);
+                let _ = control.bind_account_to_subscription(&account.id, &tx_hash, now, leeway)?;
+                tx_hash_opt = Some(tx_hash);
+            } else if invite_valid {
+                control.set_entitlement(
+                    &account.id,
+                    EntitlementStatus::Active,
+                    "invite",
+                    None,
+                    None,
+                )?;
+            }
+
+            let entitlement = control.evaluate_entitlement_with_leeway(&account.id, now, leeway)?;
+            if !entitlement.status.allows_full_access() {
+                return Err("Active Homeberry Cloud Hub subscription required.".into());
+            }
+            if control.count_owned_hubs(&account.id)? >= MAX_HUBS_PER_ACCOUNT {
+                return Err(format!(
+                    "Account limit reached: at most {MAX_HUBS_PER_ACCOUNT} Cloud Hubs per account."
+                )
+                .into());
+            }
+            if state_clone.count_existing_tenants() >= state_clone.config.max_tenants {
+                return Err("cloud hub tenant capacity reached".into());
+            }
+            let seed = random_secret()?;
+            let tid = derive_tenant_id(&state_clone.config.tenant_secret, "account-hub", &seed);
+            let hub_name = req
+                .hub_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Homeberry Cloud Hub")
+                .to_owned();
+            let device_name = req
+                .device_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty() && s.chars().count() <= 60 && !s.chars().any(char::is_control)
+                })
+                .unwrap_or("Primary Device")
+                .to_owned();
+
+            let dir = state_clone.tenant_dir(&tid);
+            private_directory(&dir)?;
+            let mut store = Store::open(&dir)?;
+            store.set_network_enabled(true)?;
+            let _ = store.configure(HubConfig {
+                name: hub_name.clone(),
+                accepting_backups: true,
+            });
+            let (invitation, _) = store.create_pairing()?;
+            let token = random_secret()?;
+            let vault_id = store.pair(PairRequest {
+                invitation,
+                token: token.clone(),
+                name: device_name,
+            })?;
+            let record = control.register_hub_with_metadata_and_quota(
+                &tid,
+                &hub_name,
+                Some(&account.id),
+                tx_hash_opt.as_deref(),
+                Some(&entitlement.source),
+                Some(&vault_id),
+                state_clone.config.default_quota_bytes,
             )?;
-        }
-
-        let entitlement = control.evaluate_entitlement_with_leeway(&account.id, now, leeway)?;
-        if !entitlement.status.allows_full_access() {
-            return Err("Active Homeberry Cloud Hub subscription required.".into());
-        }
-        if control.count_owned_hubs(&account.id)? >= MAX_HUBS_PER_ACCOUNT {
-            return Err(format!(
-                "Account limit reached: at most {MAX_HUBS_PER_ACCOUNT} Cloud Hubs per account."
-            )
-            .into());
-        }
-        if state_clone.count_existing_tenants() >= state_clone.config.max_tenants {
-            return Err("cloud hub tenant capacity reached".into());
-        }
-        let seed = random_secret()?;
-        let tid = derive_tenant_id(&state_clone.config.tenant_secret, "account-hub", &seed);
-        let hub_name = req
-            .hub_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("Homeberry Cloud Hub")
-            .to_owned();
-        let device_name = req
-            .device_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| {
-                !s.is_empty() && s.chars().count() <= 60 && !s.chars().any(char::is_control)
-            })
-            .unwrap_or("Primary Device")
-            .to_owned();
-
-        let dir = state_clone.tenant_dir(&tid);
-        private_directory(&dir)?;
-        let mut store = Store::open(&dir)?;
-        store.set_network_enabled(true)?;
-        let _ = store.configure(HubConfig {
-            name: hub_name.clone(),
-            accepting_backups: true,
-        });
-        let (invitation, _) = store.create_pairing()?;
-        let token = random_secret()?;
-        let vault_id = store.pair(PairRequest {
-            invitation,
-            token: token.clone(),
-            name: device_name,
-        })?;
-        let record = control.register_hub_with_metadata_and_quota(
-            &tid,
-            &hub_name,
-            Some(&account.id),
-            tx_hash_opt.as_deref(),
-            Some(&entitlement.source),
-            Some(&vault_id),
-            state_clone.config.default_quota_bytes,
-        )?;
-        Ok((record, token))
-    })
-    .await;
+            Ok((record, token, affected_tenants))
+        })
+        .await;
 
     match result {
-        Ok(Ok((record, token))) => {
+        Ok(Ok((record, token, affected_tenants))) => {
+            if !affected_tenants.is_empty() {
+                state
+                    .notify_tenants_of_policy_change(affected_tenants)
+                    .await;
+            }
             let _ = state.get_or_load_tenant_service(&record.tenant_id);
             let endpoint = format!("{}/t/{}", state.config.public_url, record.tenant_id);
             (

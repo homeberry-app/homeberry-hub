@@ -95,7 +95,14 @@ pub(super) async fn handle_cloud_invite_member(
             }))
             .into_response()
         }
-        Ok(Err(err)) => cloud_err(StatusCode::BAD_REQUEST, err.to_string()),
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            if msg.contains("limit reached") {
+                cloud_coded_err(StatusCode::CONFLICT, "member_limit_reached", msg)
+            } else {
+                cloud_err(StatusCode::BAD_REQUEST, msg)
+            }
+        }
         Err(_) => cloud_err(StatusCode::INTERNAL_SERVER_ERROR, "invite creation failed"),
     }
 }
@@ -117,6 +124,12 @@ pub(super) async fn handle_cloud_update_member_role(
     if let Err(resp) = require_hub_role(&state, &session.account_id, &tenant_id, true).await {
         return *resp;
     }
+    match state.resolve_tenant_policy(&tenant_id).await {
+        Ok(Some(policy)) if policy.access.is_allowed() => {}
+        Ok(Some(policy)) => return access_denied_response(&policy.access),
+        Ok(None) => return access_denied_response(&TenantWriteAccess::Expired),
+        Err(resp) => return *resp,
+    }
     let Ok(body) = to_bytes(request.into_body(), 2048).await else {
         return cloud_err(StatusCode::BAD_REQUEST, "invalid request body");
     };
@@ -133,7 +146,14 @@ pub(super) async fn handle_cloud_update_member_role(
         Ok(Ok(updated)) => {
             Json(serde_json::json!({ "ok": true, "updated": updated })).into_response()
         }
-        Ok(Err(err)) => cloud_err(StatusCode::BAD_REQUEST, err.to_string()),
+        Ok(Err(err)) => {
+            let msg = err.to_string();
+            if msg.contains("limit reached") {
+                cloud_coded_err(StatusCode::CONFLICT, "member_limit_reached", msg)
+            } else {
+                cloud_err(StatusCode::BAD_REQUEST, msg)
+            }
+        }
         Err(_) => cloud_err(StatusCode::INTERNAL_SERVER_ERROR, "role update failed"),
     }
 }
@@ -149,6 +169,12 @@ pub(super) async fn handle_cloud_remove_member(
     };
     if let Err(resp) = require_hub_role(&state, &session.account_id, &tenant_id, true).await {
         return *resp;
+    }
+    match state.resolve_tenant_policy(&tenant_id).await {
+        Ok(Some(policy)) if policy.access.is_allowed() => {}
+        Ok(Some(policy)) => return access_denied_response(&policy.access),
+        Ok(None) => return access_denied_response(&TenantWriteAccess::Expired),
+        Err(resp) => return *resp,
     }
     let state_clone = state.clone();
     let tid = tenant_id.clone();
@@ -252,6 +278,8 @@ pub(super) async fn handle_cloud_accept_invite(
                     "subscription_expired",
                     msg.trim_start_matches("subscription_expired:").trim(),
                 )
+            } else if msg.contains("limit reached") {
+                cloud_coded_err(StatusCode::CONFLICT, "member_limit_reached", msg)
             } else {
                 cloud_coded_err(StatusCode::BAD_REQUEST, "invalid_invite", msg)
             }

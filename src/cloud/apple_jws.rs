@@ -219,8 +219,8 @@ pub fn verify_apple_jws_with_root<T: DeserializeOwned>(
 }
 
 fn environment_allowed(env: Option<&str>, allowed_environments: &[String]) -> bool {
-    let Some(env) = env else {
-        return true;
+    let Some(env) = env.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
     };
     if allowed_environments.is_empty() {
         return !env.eq_ignore_ascii_case("Xcode");
@@ -252,6 +252,9 @@ pub fn verify_storekit2_jws_signed(
     }
     if !environment_allowed(tx.environment.as_deref(), allowed_environments) {
         return Err("StoreKit transaction environment is not allowed".into());
+    }
+    if tx.revocation_date.is_none() && tx.expires_date.is_none() {
+        return Err("missing expiresDate in StoreKit transaction".into());
     }
     Ok(tx)
 }
@@ -295,11 +298,12 @@ pub fn verify_storekit2_jws_active_with_env(
     if tx.revocation_date.is_some() {
         return Err("StoreKit subscription has been revoked".into());
     }
-    if let Some(expires_ms) = tx.expires_date {
-        let now_ms = (now_unix_secs as i64) * 1000;
-        if expires_ms <= now_ms {
-            return Err("StoreKit subscription has expired".into());
-        }
+    let Some(expires_ms) = tx.expires_date else {
+        return Err("missing expiresDate in StoreKit transaction".into());
+    };
+    let now_ms = (now_unix_secs as i64) * 1000;
+    if expires_ms <= now_ms {
+        return Err("StoreKit subscription has expired".into());
     }
     Ok(tx)
 }

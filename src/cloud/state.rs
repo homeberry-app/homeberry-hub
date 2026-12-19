@@ -8,8 +8,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use homeberry_hub::{
-    Result, Store, admin_auth, digest, now_seconds, private_directory, read_unpoisoned,
-    write_unpoisoned,
+    Result, Store, admin_auth, digest, lock_unpoisoned, now_seconds, private_directory,
+    read_unpoisoned, write_unpoisoned,
 };
 use std::{
     collections::HashMap,
@@ -24,7 +24,7 @@ use super::config::{
     APPLE_ROOT_CA_G3_DER, CLOUD_SESSION_COOKIE, CloudConfig, ct_eq_str, is_valid_tenant_id,
 };
 use super::http::{access_denied_info, is_safe_tenant_path_segment};
-use super::policy::{ProvisionRateLimiter, TenantPolicyCache as PolicyCache};
+use super::policy::{KeyedRateLimiter, ProvisionRateLimiter, TenantPolicyCache as PolicyCache};
 
 pub struct CloudStateInner {
     pub config: CloudConfig,
@@ -36,6 +36,11 @@ pub struct CloudStateInner {
     pub(in crate::cloud) runtimes: RwLock<HashMap<String, crate::gateway::Service>>,
     pub(in crate::cloud) provision_limiter: Mutex<ProvisionRateLimiter>,
     pub(in crate::cloud) webhook_limiter: Mutex<ProvisionRateLimiter>,
+    pub(in crate::cloud) auth_limiter: Mutex<ProvisionRateLimiter>,
+    pub(in crate::cloud) hub_create_limiter: Mutex<ProvisionRateLimiter>,
+    pub(in crate::cloud) invite_limiter: Mutex<ProvisionRateLimiter>,
+    pub(in crate::cloud) invite_account_limiter: Mutex<KeyedRateLimiter>,
+    pub(in crate::cloud) quota_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(in crate::cloud) bootstrap_lock: Mutex<()>,
 }
 
@@ -72,8 +77,24 @@ impl CloudState {
             runtimes: RwLock::new(HashMap::new()),
             provision_limiter: Mutex::new(ProvisionRateLimiter::new(60)),
             webhook_limiter: Mutex::new(ProvisionRateLimiter::new(240)),
+            auth_limiter: Mutex::new(ProvisionRateLimiter::new(60)),
+            hub_create_limiter: Mutex::new(ProvisionRateLimiter::new(60)),
+            invite_limiter: Mutex::new(ProvisionRateLimiter::new(60)),
+            invite_account_limiter: Mutex::new(KeyedRateLimiter::new(10)),
+            quota_locks: Mutex::new(HashMap::new()),
             bootstrap_lock: Mutex::new(()),
         })))
+    }
+
+    pub(super) fn account_quota_lock(&self, owner_account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = lock_unpoisoned(&self.quota_locks);
+        if !guard.contains_key(owner_account_id) && guard.len() > 256 {
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        guard
+            .entry(owner_account_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub(super) fn open_control(&self) -> Result<ControlStore> {

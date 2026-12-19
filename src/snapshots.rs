@@ -7,6 +7,13 @@ pub struct ExportedSnapshot {
     pub body: Vec<u8>,
 }
 
+pub struct SnapshotExportMeta {
+    pub vault: String,
+    pub id: String,
+    pub stored_at: String,
+    pub bytes: i64,
+}
+
 impl Store {
     /// Output is private and create-only; never print the bearer credential.
     pub fn create_vault(&mut self, output: &Path) -> Result<String> {
@@ -81,6 +88,16 @@ impl Store {
         vault: &str,
         bytes: &[u8],
         tenant_quota_bytes: Option<i64>,
+    ) -> Result<Snapshot> {
+        self.put_with_shared_quota(vault, bytes, tenant_quota_bytes, 0)
+    }
+
+    pub fn put_with_shared_quota(
+        &mut self,
+        vault: &str,
+        bytes: &[u8],
+        tenant_quota_bytes: Option<i64>,
+        external_used_bytes: i64,
     ) -> Result<Snapshot> {
         if !self.config()?.accepting_backups {
             return Err(Box::new(StoreError::UploadsPaused));
@@ -160,7 +177,8 @@ impl Store {
                             )
                             .get_result::<TotalBytes>(tx)?
                             .total;
-                            let total_after = snap_bytes.saturating_add(relay_bytes);
+                            let local_after = snap_bytes.saturating_add(relay_bytes);
+                            let total_after = external_used_bytes.max(0).saturating_add(local_after);
                             if total_after > quota {
                                 // Returning Err inside immediate_transaction atomically rolls back
                                 // both the insert and any retention pruning above.
@@ -235,6 +253,7 @@ impl Store {
 
     /// Returns all encrypted backup envelopes across non-revoked vaults for zero-knowledge
     /// vault export (`tar.gz` migration bundle). Blobs remain end-to-end encrypted ciphertext.
+    #[allow(dead_code)]
     pub fn export_all_snapshots(&mut self) -> Result<Vec<ExportedSnapshot>> {
         let rows: Vec<(String, String, String, Vec<u8>)> = schema::snapshots::table
             .inner_join(schema::vaults::table)
@@ -260,6 +279,71 @@ impl Store {
                 body,
             })
             .collect())
+    }
+
+    /// Streams encrypted backup envelopes inside a single SQLite `DEFERRED` read transaction
+    /// so manifest metadata and streamed BLOBs share a consistent WAL snapshot without
+    /// buffering all ciphertext in memory at once.
+    pub fn stream_export_snapshots<FHeader, FEntry>(
+        &mut self,
+        mut on_header: FHeader,
+        mut on_entry: FEntry,
+    ) -> Result<()>
+    where
+        FHeader: FnMut(&HubConfig, &[SnapshotExportMeta]) -> Result<()>,
+        FEntry: FnMut(&SnapshotExportMeta, &[u8]) -> Result<()>,
+    {
+        self.db
+            .transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                let (cfg_name, accepting): (String, i32) = schema::hub_config::table
+                    .filter(schema::hub_config::singleton.eq(1))
+                    .select((
+                        schema::hub_config::name,
+                        schema::hub_config::accepting_backups,
+                    ))
+                    .first(tx)?;
+                let cfg = HubConfig {
+                    name: cfg_name,
+                    accepting_backups: accepting != 0,
+                };
+                let rows: Vec<(String, String, String, i64)> = schema::snapshots::table
+                    .inner_join(schema::vaults::table)
+                    .filter(schema::vaults::revoked.eq(0))
+                    .order((
+                        schema::snapshots::vault.asc(),
+                        schema::snapshots::stored_at.desc(),
+                        schema::snapshots::id.asc(),
+                    ))
+                    .select((
+                        schema::snapshots::vault,
+                        schema::snapshots::id,
+                        schema::snapshots::stored_at,
+                        blob_length(schema::snapshots::body),
+                    ))
+                    .load(tx)?;
+                let metas: Vec<SnapshotExportMeta> = rows
+                    .into_iter()
+                    .map(|(vault, id, stored_at, bytes)| SnapshotExportMeta {
+                        vault,
+                        id,
+                        stored_at,
+                        bytes,
+                    })
+                    .collect();
+                on_header(&cfg, &metas)?;
+                for meta in &metas {
+                    let body: Vec<u8> = schema::snapshots::table
+                        .filter(schema::snapshots::vault.eq(&meta.vault))
+                        .filter(schema::snapshots::id.eq(&meta.id))
+                        .select(schema::snapshots::body)
+                        .first(tx)?;
+                    if digest(&body) != meta.id {
+                        return Err("snapshot integrity check failed".into());
+                    }
+                    on_entry(meta, &body)?;
+                }
+                Ok(())
+            })
     }
 }
 

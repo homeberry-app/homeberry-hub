@@ -253,6 +253,28 @@ pub(super) async fn handle_inner(
             }
             return resp;
         }
+    } else if method == axum::http::Method::GET && path.starts_with("/v1/backups/") {
+        let bucket_key = vault.as_deref().unwrap_or("anonymous");
+        if let Err(retry_after) = service
+            .gateway
+            .rate_limiter
+            .check(bucket_key, RateLimitClass::Read)
+        {
+            service.gateway.events.record(
+                "warn",
+                category,
+                format!("GET {category} -> 429 (rate limited for {retry_after}s)"),
+            );
+            let mut resp = coded_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limited",
+                "Too many backup download requests; retry shortly.",
+            );
+            if let Ok(val) = header::HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return resp;
+        }
     }
     let bytes = if method == axum::http::Method::GET {
         axum::body::Bytes::new()

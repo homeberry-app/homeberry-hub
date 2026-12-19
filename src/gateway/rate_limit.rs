@@ -7,12 +7,16 @@ const BODY_REPEAT_MAX_ENTRIES: usize = 512;
 const RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
 const DEFAULT_WRITE_RATE_LIMIT_PER_MIN: usize = 120;
 const DEFAULT_PRESENCE_RATE_LIMIT_PER_MIN: usize = 240;
+const DEFAULT_READ_RATE_LIMIT_PER_MIN: usize = 120;
+const DEFAULT_PUBLISH_RATE_LIMIT_PER_MIN: usize = 120;
 const RATE_LIMIT_MAX_BUCKETS: usize = 512;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RateLimitClass {
     Write,
     Presence,
+    Read,
+    Publish,
 }
 
 /// Bounded per-device sliding-window rate limiter protecting SQLite and tenant I/O from
@@ -20,6 +24,8 @@ pub enum RateLimitClass {
 pub struct TenantRateLimiter {
     write_limit: usize,
     presence_limit: usize,
+    read_limit: usize,
+    publish_limit: usize,
     buckets: Mutex<HashMap<(String, RateLimitClass), Vec<std::time::Instant>>>,
 }
 
@@ -34,11 +40,39 @@ impl Default for TenantRateLimiter {
 
 impl TenantRateLimiter {
     pub fn with_limits(write_limit: usize, presence_limit: usize) -> Self {
+        Self::with_all_limits(
+            write_limit,
+            presence_limit,
+            DEFAULT_READ_RATE_LIMIT_PER_MIN,
+            DEFAULT_PUBLISH_RATE_LIMIT_PER_MIN,
+        )
+    }
+
+    pub fn with_all_limits(
+        write_limit: usize,
+        presence_limit: usize,
+        read_limit: usize,
+        publish_limit: usize,
+    ) -> Self {
         Self {
             write_limit: write_limit.max(1),
             presence_limit: presence_limit.max(1),
+            read_limit: read_limit.max(1),
+            publish_limit: publish_limit.max(1),
             buckets: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn with_read_limit(mut self, read_limit: usize) -> Self {
+        self.read_limit = read_limit.max(1);
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn with_publish_limit(mut self, publish_limit: usize) -> Self {
+        self.publish_limit = publish_limit.max(1);
+        self
     }
 
     pub fn check(&self, key: &str, class: RateLimitClass) -> std::result::Result<(), u64> {
@@ -46,6 +80,8 @@ impl TenantRateLimiter {
         let limit = match class {
             RateLimitClass::Write => self.write_limit,
             RateLimitClass::Presence => self.presence_limit,
+            RateLimitClass::Read => self.read_limit,
+            RateLimitClass::Publish => self.publish_limit,
         };
         let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() >= RATE_LIMIT_MAX_BUCKETS {

@@ -20,7 +20,7 @@ use serde::Deserialize;
 use std::{collections::HashSet, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, broadcast};
 
-use super::{Service, error, hub_paused_response};
+use super::{RateLimitClass, Service, error, hub_paused_response};
 
 const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
@@ -214,6 +214,31 @@ pub(super) async fn handle_stream_socket_with_timeouts(
                                 }
                             }
                             StreamClientFrame::Publish { channel, capability, payload } => {
+                                if service
+                                    .gateway
+                                    .rate_limiter
+                                    .check(&vault_id, RateLimitClass::Publish)
+                                    .is_err()
+                                {
+                                    if !send_ws_with_timeout(
+                                        &mut socket,
+                                        Message::Text(
+                                            serde_json::json!({
+                                                "type": "error",
+                                                "code": "rate_limited",
+                                                "message": "publish rate limit exceeded"
+                                            })
+                                            .to_string()
+                                            .into(),
+                                        ),
+                                        send_timeout,
+                                    )
+                                    .await
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 let normalized = channel.to_ascii_lowercase();
                                 if !valid_hex_channel(&normalized)
                                     || payload.is_empty()

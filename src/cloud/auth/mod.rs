@@ -16,13 +16,19 @@ use axum::{
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
-use homeberry_hub::Result;
+use homeberry_hub::{Result, lock_unpoisoned};
 use serde::Deserialize;
 use std::time::Duration;
 
-use super::{CloudState, cloud_err, extract_cloud_session_cookie};
+use super::{CloudState, cloud_err, extract_cloud_session_cookie, rate_limited_response};
 
 pub(super) async fn handle_apple_oauth_start(State(state): State<CloudState>) -> Response {
+    if let Err(retry_after) = lock_unpoisoned(&state.auth_limiter).check() {
+        return rate_limited_response(
+            retry_after,
+            "too many authentication requests; retry shortly",
+        );
+    }
     if !state.apple_oauth.is_web_configured() {
         return cloud_err(
             StatusCode::SERVICE_UNAVAILABLE,

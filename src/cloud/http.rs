@@ -9,7 +9,7 @@ use axum::{
     http::{Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
 };
-use homeberry_hub::{Result, web_assets};
+use homeberry_hub::{Result, Store, web_assets};
 use qrcode::{QrCode, render::svg};
 use serde::Serialize;
 
@@ -54,6 +54,14 @@ pub(super) fn cloud_coded_err(
         })),
     )
         .into_response()
+}
+
+pub(super) fn rate_limited_response(retry_after: u64, message: &str) -> Response {
+    let mut resp = cloud_coded_err(StatusCode::TOO_MANY_REQUESTS, "rate_limited", message);
+    if let Ok(val) = header::HeaderValue::from_str(&retry_after.to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
 }
 
 pub(super) fn access_denied_info(access: &TenantWriteAccess) -> crate::gateway::AccessDeniedInfo {
@@ -384,8 +392,79 @@ pub(super) async fn handle_tenant_route(
         }
     }
 
-    service.tenant_quota_bytes = Some(policy.quota_bytes);
+    let is_quota_mutating = *request.method() == Method::POST
+        && (inner_path == "/v1/backups"
+            || inner_path
+                .strip_prefix("/v1/relay/")
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())));
+
+    let mut _quota_guard = None;
+    if is_quota_mutating {
+        let state_clone = state.clone();
+        let tid = tenant_id.clone();
+        let default_quota = state.config.default_quota_bytes;
+        let scope_res =
+            tokio::task::spawn_blocking(move || -> Result<Option<(String, i64, Vec<String>)>> {
+                let mut control = state_clone.open_control()?;
+                control.account_owned_quota_scope(&tid, default_quota)
+            })
+            .await;
+        let scope = match scope_res {
+            Ok(Ok(s)) => s,
+            _ => {
+                let mut resp = cloud_coded_err(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "control_store_busy",
+                    "Cloud Hub control store is temporarily busy; retry shortly.",
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, header::HeaderValue::from_static("2"));
+                return resp;
+            }
+        };
+        if let Some((owner_id, shared_quota, owned_tids)) = scope {
+            let lock = state.account_quota_lock(&owner_id);
+            _quota_guard = Some(lock.lock_owned().await);
+            let state_clone = state.clone();
+            let current_tid = tenant_id.clone();
+            let sibling_res = tokio::task::spawn_blocking(move || -> Result<i64> {
+                let mut external = 0i64;
+                for sib_tid in &owned_tids {
+                    if sib_tid == &current_tid {
+                        continue;
+                    }
+                    let dir = state_clone.tenant_dir(sib_tid);
+                    if dir.is_dir() {
+                        let mut store = Store::open(&dir)?;
+                        external = external.saturating_add(store.storage_usage_bytes()?);
+                    }
+                }
+                Ok(external)
+            })
+            .await;
+            let external_used = match sibling_res {
+                Ok(Ok(bytes)) => bytes,
+                _ => {
+                    return cloud_coded_err(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "storage_busy",
+                        "Hub storage is temporarily busy; retry shortly.",
+                    );
+                }
+            };
+            service.tenant_quota_bytes = Some(shared_quota);
+            service.external_used_bytes = external_used;
+        } else {
+            service.tenant_quota_bytes = Some(policy.quota_bytes);
+            service.external_used_bytes = 0;
+        }
+    } else {
+        service.tenant_quota_bytes = Some(policy.quota_bytes);
+        service.external_used_bytes = 0;
+    }
+
     let response = crate::gateway::handle_cloud_device_request(service, request).await;
+    drop(_quota_guard);
     if inner_path == "/v1/manage/overview" && response.status() == StatusCode::OK {
         if let Ok(body_bytes) = to_bytes(response.into_body(), 512 * 1024).await
             && let Ok(mut json) = serde_json::from_slice::<serde_json::Value>(&body_bytes)

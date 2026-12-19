@@ -87,6 +87,7 @@ pub(crate) struct ServiceInner {
 pub(crate) struct Service {
     inner: Arc<ServiceInner>,
     pub(crate) tenant_quota_bytes: Option<i64>,
+    pub(crate) external_used_bytes: i64,
 }
 
 impl Service {
@@ -105,6 +106,7 @@ impl Service {
                 access_checker,
             }),
             tenant_quota_bytes,
+            external_used_bytes: 0,
         }
     }
 

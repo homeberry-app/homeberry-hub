@@ -6,12 +6,12 @@ use homeberry_hub::{Result, digest, now_seconds, random_secret, with_busy_retry}
 
 use super::ControlStore;
 use super::entitlements::tenant_policy_tx;
-use super::hubs::sanitize_hub_name;
+use super::hubs::{count_hub_members_tx, role_for_hub_tx, sanitize_hub_name};
 use super::models::{
-    CloudHubMember, DEFAULT_WEBHOOK_LEEWAY_SECONDS, HubRole, MEMBER_INVITE_TTL_SECONDS,
-    MemberInviteInfo, TenantWriteAccess,
+    CloudHubMember, DEFAULT_WEBHOOK_LEEWAY_SECONDS, HubRole, MAX_MEMBERS_PER_HUB,
+    MAX_PENDING_INVITES_PER_HUB, MEMBER_INVITE_TTL_SECONDS, MemberInviteInfo, TenantWriteAccess,
 };
-use super::rows::{InviteRow, MemberRow, ScalarText};
+use super::rows::{InviteRow, MemberRow, ScalarCount, ScalarText};
 
 impl ControlStore {
     pub fn list_members(&mut self, tenant_id: &str) -> Result<Vec<CloudHubMember>> {
@@ -48,23 +48,46 @@ impl ControlStore {
         if matches!(role, HubRole::Owner) {
             return Err("cannot invite another owner".into());
         }
+        let now = now_seconds();
         let code = random_secret()?;
         let code_hash = digest(code.as_bytes());
-        let expires_at = now_seconds() + MEMBER_INVITE_TTL_SECONDS;
+        let expires_at = now + MEMBER_INVITE_TTL_SECONDS;
         let clean_label = sanitize_hub_name(label);
         with_busy_retry(|| {
-            diesel::sql_query(
-                "INSERT INTO member_invites (code_hash, tenant_id, role, label, created_by, expires_at, used_at)
-                 VALUES (?, ?, ?, ?, ?, ?, NULL)",
-            )
-            .bind::<Text, _>(&code_hash)
-            .bind::<Text, _>(tenant_id)
-            .bind::<Text, _>(role.as_str())
-            .bind::<Text, _>(&clean_label)
-            .bind::<Text, _>(created_by)
-            .bind::<BigInt, _>(expires_at)
-            .execute(&mut self.conn)?;
-            Ok(())
+            self.conn
+                .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                    let pending_count: ScalarCount = diesel::sql_query(
+                        "SELECT COUNT(*) AS value FROM member_invites
+                         WHERE tenant_id = ? AND used_at IS NULL AND expires_at > ?",
+                    )
+                    .bind::<Text, _>(tenant_id)
+                    .bind::<BigInt, _>(now)
+                    .get_result(tx)?;
+                    if pending_count.value.max(0) as usize >= MAX_PENDING_INVITES_PER_HUB {
+                        return Err(format!(
+                            "Invite limit reached: at most {MAX_PENDING_INVITES_PER_HUB} pending invites per Cloud Hub."
+                        )
+                        .into());
+                    }
+                    if count_hub_members_tx(tx, tenant_id)? >= MAX_MEMBERS_PER_HUB {
+                        return Err(format!(
+                            "Member limit reached: at most {MAX_MEMBERS_PER_HUB} members per Cloud Hub."
+                        )
+                        .into());
+                    }
+                    diesel::sql_query(
+                        "INSERT INTO member_invites (code_hash, tenant_id, role, label, created_by, expires_at, used_at)
+                         VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                    )
+                    .bind::<Text, _>(&code_hash)
+                    .bind::<Text, _>(tenant_id)
+                    .bind::<Text, _>(role.as_str())
+                    .bind::<Text, _>(&clean_label)
+                    .bind::<Text, _>(created_by)
+                    .bind::<BigInt, _>(expires_at)
+                    .execute(tx)?;
+                    Ok(())
+                })
         })?;
         Ok(MemberInviteInfo {
             code,
@@ -121,6 +144,14 @@ impl ControlStore {
                         }
                     }
                     let role = HubRole::parse(&inv.role).ok_or("invalid invite role")?;
+                    if role_for_hub_tx(tx, account_id, &inv.tenant_id)?.is_none()
+                        && count_hub_members_tx(tx, &inv.tenant_id)? >= MAX_MEMBERS_PER_HUB
+                    {
+                        return Err(format!(
+                            "Member limit reached: at most {MAX_MEMBERS_PER_HUB} members per Cloud Hub."
+                        )
+                        .into());
+                    }
                     let updated = diesel::sql_query(
                         "UPDATE member_invites SET used_at = ? WHERE code_hash = ? AND used_at IS NULL",
                     )

@@ -123,6 +123,7 @@ fn verifies_storekit2_jws_chain_and_rejects_tampered_or_expired() {
         "originalTransactionId": "2000000123456789",
         "bundleId": "net.prismworkspace.Prism",
         "productId": "net.prismworkspace.Prism.cloud_hub.monthly",
+        "environment": "Production",
         "expiresDate": future_ms
     });
     let jws = sign_test_jws(&valid_payload, &leaf_der, &inter_der, &leaf_pkcs8);
@@ -146,6 +147,7 @@ fn verifies_storekit2_jws_chain_and_rejects_tampered_or_expired() {
             "originalTransactionId": "9999999999999999",
             "bundleId": "net.prismworkspace.Prism",
             "productId": "net.prismworkspace.Prism.cloud_hub.monthly",
+            "environment": "Production",
             "expiresDate": future_ms
         }))
         .unwrap(),
@@ -162,6 +164,7 @@ fn verifies_storekit2_jws_chain_and_rejects_tampered_or_expired() {
             "originalTransactionId": "2000000123456789",
             "bundleId": "net.prismworkspace.Prism",
             "productId": "net.prismworkspace.Prism.cloud_hub.monthly",
+            "environment": "Production",
             "expiresDate": past_ms
         }),
         &leaf_der,
@@ -179,6 +182,7 @@ fn verifies_storekit2_jws_chain_and_rejects_tampered_or_expired() {
             "originalTransactionId": "2000000123456789",
             "bundleId": "net.prismworkspace.Prism",
             "productId": "net.prismworkspace.Prism.cloud_hub.monthly",
+            "environment": "Production",
             "expiresDate": future_ms,
             "revocationDate": past_ms
         }),
@@ -210,6 +214,7 @@ async fn enforces_strict_tenant_isolation_and_replay_protection() {
             "originalTransactionId": "tx-household-alpha",
             "bundleId": "net.prismworkspace.Prism",
             "productId": "net.prismworkspace.Prism.cloud_hub.monthly",
+            "environment": "Production",
             "expiresDate": ((now_secs + 3600) as i64) * 1000
         }),
         &leaf_der,
@@ -794,6 +799,7 @@ async fn entitlement_lifecycle_billing_grace_retry_expiry_refund_revocation_and_
         })),
         Some(&serde_json::json!({
             "originalTransactionId": orig_tx,
+            "environment": "Production",
             "autoRenewStatus": 0,
             "signedDate": now_ms + 2_000
         })),
@@ -845,6 +851,7 @@ async fn entitlement_lifecycle_billing_grace_retry_expiry_refund_revocation_and_
         })),
         Some(&serde_json::json!({
             "originalTransactionId": orig_tx,
+            "environment": "Production",
             "gracePeriodExpiresDate": (now + 86400) * 1000,
             "isInBillingRetryPeriod": true,
             "signedDate": now_ms + 3_000
@@ -901,6 +908,7 @@ async fn entitlement_lifecycle_billing_grace_retry_expiry_refund_revocation_and_
         })),
         Some(&serde_json::json!({
             "originalTransactionId": orig_tx,
+            "environment": "Production",
             "isInBillingRetryPeriod": true,
             "signedDate": now_ms + 4_000
         })),
@@ -1244,6 +1252,7 @@ async fn assn_v2_webhook_verifies_signatures_deduplicates_and_blocks_out_of_orde
             "originalTransactionId": "tx-unrelated-iap",
             "bundleId": "net.prismworkspace.Prism",
             "productId": "net.prismworkspace.Prism.family_upgrade",
+            "environment": "Production",
             "revocationDate": now_ms
         })),
         None,

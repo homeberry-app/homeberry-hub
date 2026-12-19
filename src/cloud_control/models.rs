@@ -1,13 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 pub const MAX_HUBS_PER_ACCOUNT: usize = 3;
-pub const DEFAULT_HUB_QUOTA_BYTES: i64 = 5 * 1024 * 1024 * 1024; // 5 GiB shared quota
+pub const MAX_MEMBERS_PER_HUB: usize = 32;
+pub const MAX_PENDING_INVITES_PER_HUB: usize = 32;
+pub const DEFAULT_HUB_QUOTA_BYTES: i64 = 2 * 1024 * 1024 * 1024; // 2 GiB shared quota
 pub const GRACE_PERIOD_SECONDS: i64 = 30 * 24 * 60 * 60; // 30 days read-only grace
 pub const DEFAULT_WEBHOOK_LEEWAY_SECONDS: i64 = 5 * 60; // 5 min transient webhook delay buffer
 pub(super) const SESSION_TTL_SECONDS: i64 = 14 * 24 * 60 * 60; // 14 days
 pub(super) const OAUTH_STATE_TTL_SECONDS: i64 = 10 * 60; // 10 minutes
 pub(super) const MEMBER_INVITE_TTL_SECONDS: i64 = 7 * 24 * 60 * 60; // 7 days
-pub(super) const CONTROL_SCHEMA_VERSION: i64 = 1;
+pub(super) const CONTROL_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

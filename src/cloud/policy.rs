@@ -8,6 +8,8 @@ use std::{
 
 use super::config::{POLICY_CACHE_ACTIVE_TTL, POLICY_CACHE_DENIED_TTL, POLICY_CACHE_MAX_ENTRIES};
 
+const KEYED_RATE_LIMIT_MAX_BUCKETS: usize = 1024;
+
 pub(super) struct ProvisionRateLimiter {
     window: Instant,
     count: usize,
@@ -23,16 +25,65 @@ impl ProvisionRateLimiter {
         }
     }
 
-    pub(super) fn allow(&mut self) -> bool {
-        if self.window.elapsed() >= Duration::from_secs(60) {
+    pub(super) fn check(&mut self) -> std::result::Result<(), u64> {
+        let window_len = Duration::from_secs(60);
+        let elapsed = self.window.elapsed();
+        if elapsed >= window_len {
             self.window = Instant::now();
             self.count = 0;
         }
         if self.count >= self.limit {
-            return false;
+            let retry_after = window_len.saturating_sub(elapsed).as_secs().clamp(1, 60);
+            return Err(retry_after);
         }
         self.count += 1;
-        true
+        Ok(())
+    }
+
+    pub(super) fn allow(&mut self) -> bool {
+        self.check().is_ok()
+    }
+}
+
+pub(super) struct KeyedRateLimiter {
+    limit: usize,
+    window: Duration,
+    buckets: HashMap<String, Vec<Instant>>,
+}
+
+impl KeyedRateLimiter {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1),
+            window: Duration::from_secs(60),
+            buckets: HashMap::new(),
+        }
+    }
+
+    pub(super) fn check(&mut self, key: &str) -> std::result::Result<(), u64> {
+        let now = Instant::now();
+        if self.buckets.len() >= KEYED_RATE_LIMIT_MAX_BUCKETS {
+            self.buckets.retain(|_, hits| {
+                hits.retain(|t| now.saturating_duration_since(*t) < self.window);
+                !hits.is_empty()
+            });
+            if self.buckets.len() >= KEYED_RATE_LIMIT_MAX_BUCKETS {
+                self.buckets.clear();
+            }
+        }
+        let hits = self.buckets.entry(key.to_owned()).or_default();
+        hits.retain(|t| now.saturating_duration_since(*t) < self.window);
+        if hits.len() >= self.limit {
+            let oldest = hits[0];
+            let retry_after = self
+                .window
+                .saturating_sub(now.saturating_duration_since(oldest))
+                .as_secs()
+                .clamp(1, 60);
+            return Err(retry_after);
+        }
+        hits.push(now);
+        Ok(())
     }
 }
 

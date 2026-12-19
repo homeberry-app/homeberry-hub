@@ -143,6 +143,7 @@ pub(super) fn handle_relay_route(
 ) -> Result<Response> {
     let gateway = &service.gateway;
     let tenant_quota_bytes = service.tenant_quota_bytes;
+    let external_used_bytes = service.external_used_bytes;
     let parts: Vec<_> = path.trim_start_matches("/v1/relay/").split('/').collect();
     let channel = parts[0];
     if channel.len() != 64 || !channel.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -153,13 +154,14 @@ pub(super) fn handle_relay_route(
             Ok(axum::Json(store.relay_head(vault, channel, relay_capability)?).into_response())
         }
         ("POST", [_]) => {
-            let (head, advanced) = store.relay_put_with_quota(
+            let (head, advanced) = store.relay_put_with_shared_quota(
                 vault,
                 channel,
                 relay_capability,
                 relay_sequence,
                 bytes,
                 tenant_quota_bytes,
+                external_used_bytes,
             )?;
             if advanced {
                 gateway.relay_bus.notify(channel);

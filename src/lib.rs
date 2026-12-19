@@ -24,7 +24,7 @@ mod snapshots;
 pub use error::{Result, StoreError, is_sqlite_busy_message, with_busy_retry};
 pub use pairing::{PairRequest, now_seconds, random_secret};
 pub use relay::{MAX_RELAY_BYTES, RelayHead};
-pub use snapshots::ExportedSnapshot;
+pub use snapshots::{ExportedSnapshot, SnapshotExportMeta};
 
 /// Acquires a `Mutex` guard, recovering cleanly from lock poisoning instead of panicking.
 pub fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -299,6 +299,19 @@ impl Store {
             }
             None => false,
         })
+    }
+
+    pub fn storage_usage_bytes(&mut self) -> Result<i64> {
+        let snap_bytes: i64 =
+            diesel::sql_query("SELECT COALESCE(sum(length(body)), 0) AS total FROM snapshots")
+                .get_result::<TotalBytes>(&mut self.db)?
+                .total;
+        let relay_bytes: i64 = diesel::sql_query(
+            "SELECT COALESCE(sum(length(body)), 0) AS total FROM relay_mailboxes WHERE revoked = 0 AND body IS NOT NULL",
+        )
+        .get_result::<TotalBytes>(&mut self.db)?
+        .total;
+        Ok(snap_bytes.saturating_add(relay_bytes))
     }
 
     pub fn admin_status(&mut self) -> Result<serde_json::Value> {

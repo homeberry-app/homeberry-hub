@@ -21,6 +21,8 @@ mod auth;
 mod config;
 mod http;
 mod hubs;
+#[cfg(test)]
+mod launch_readiness_tests;
 mod members;
 mod policy;
 mod state;
@@ -43,8 +45,8 @@ use homeberry_hub::private_directory;
 use http::{
     access_denied_info, access_denied_response, cloud_coded_err, cloud_err, delete_account_json,
     extract_cloud_session_cookie, format_cloud_pairing_code, handle_health, handle_mode,
-    handle_static_asset, handle_tenant_route, is_safe_tenant_path_segment, render_qr_svg,
-    require_session,
+    handle_static_asset, handle_tenant_route, is_safe_tenant_path_segment, rate_limited_response,
+    render_qr_svg, require_session,
 };
 
 use crate::cloud_oauth::OAuthProvider;

@@ -126,6 +126,7 @@ pub(super) fn handle_device_route(ctx: DeviceRouteContext) -> Result<Response> {
     let directory = &service.directory;
     let gateway = &service.gateway;
     let tenant_quota_bytes = service.tenant_quota_bytes;
+    let external_used_bytes = service.external_used_bytes;
     let mut store = match reusable_store {
         Some(store) => store,
         None => Store::open(directory)?,
@@ -236,7 +237,7 @@ pub(super) fn handle_device_route(ctx: DeviceRouteContext) -> Result<Response> {
     }
     match (method.as_str(), path.as_str()) {
         ("POST", "/v1/backups") => Ok(axum::Json(serde_json::json!({
-            "receipt": store.put_with_quota(&vault, &bytes, tenant_quota_bytes)?,
+            "receipt": store.put_with_shared_quota(&vault, &bytes, tenant_quota_bytes, external_used_bytes)?,
             "durability": "hub-storage",
         }))
         .into_response()),

@@ -19,8 +19,34 @@ use crate::cloud::apple_jws::{
 use crate::cloud::config::{derive_tenant_id, is_valid_tenant_id};
 use crate::cloud::{
     CloudState, access_denied_response, cloud_coded_err, cloud_err, format_cloud_pairing_code,
-    render_qr_svg,
+    rate_limited_response, render_qr_svg,
 };
+
+struct ProvisionOutcome {
+    paired_token: Option<String>,
+    linked_account_id: Option<String>,
+    affected_tenants: Vec<String>,
+}
+
+enum ProvisionError {
+    Revoked { revoked_at: Option<i64> },
+    CapacityReached,
+    AccountLimitReached(String),
+    Other(#[allow(dead_code)] String),
+}
+
+impl From<Box<dyn std::error::Error + Send + Sync>> for ProvisionError {
+    fn from(err: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        let msg = err.to_string();
+        if msg.contains("Account limit reached") {
+            Self::AccountLimitReached(msg)
+        } else if msg.contains("capacity") {
+            Self::CapacityReached
+        } else {
+            Self::Other(msg)
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case")]
@@ -69,10 +95,9 @@ pub(in crate::cloud) async fn handle_provision(
     State(state): State<CloudState>,
     Json(req): Json<ProvisionRequest>,
 ) -> Response {
-    if !lock_unpoisoned(&state.provision_limiter).allow() {
-        return cloud_coded_err(
-            StatusCode::TOO_MANY_REQUESTS,
-            "rate_limited",
+    if let Err(retry_after) = lock_unpoisoned(&state.provision_limiter).check() {
+        return rate_limited_response(
+            retry_after,
             "too many provisioning requests; try again shortly",
         );
     }
@@ -205,14 +230,44 @@ pub(in crate::cloud) async fn handle_provision(
     let state_clone = state.clone();
     let tid = tenant_id.clone();
     let leeway = state.config.webhook_expiry_leeway_secs;
-    let outcome =
-        tokio::task::spawn_blocking(move || -> Result<(Option<String>, Option<String>)> {
+    let outcome = tokio::task::spawn_blocking(
+        move || -> std::result::Result<ProvisionOutcome, ProvisionError> {
             let _guard = lock_unpoisoned(&state_clone.bootstrap_lock);
+            let mut control = state_clone.open_control()?;
+            let now = now_seconds();
+            let mut affected_tenants: Vec<String> = Vec::new();
+
+            // Always evaluate verified StoreKit subscription state (even for unlinked tenants)
+            // BEFORE creating any tenant directory/SQLite DB on disk so revoked subscriptions
+            // return 402 without leaving orphan tenant directories behind.
+            if let Some(sub_event) = subscription_event {
+                let apply_outcome = control.apply_subscription_event(sub_event, now, leeway)?;
+                affected_tenants.extend(apply_outcome.affected_tenants);
+                if apply_outcome.entitlement.status == EntitlementStatus::Revoked {
+                    return Err(ProvisionError::Revoked {
+                        revoked_at: apply_outcome.entitlement.revoked_at,
+                    });
+                }
+            }
+            if let Some(ref apple) = verified_apple
+                && !state_clone.is_admin_subject(&apple.subject)
+                && let Some(existing_account_id) =
+                    control.find_account_id_by_oauth(&apple.provider, &apple.subject)?
+            {
+                let ent =
+                    control.evaluate_entitlement_with_leeway(&existing_account_id, now, leeway)?;
+                if ent.status == EntitlementStatus::Revoked {
+                    return Err(ProvisionError::Revoked {
+                        revoked_at: ent.revoked_at,
+                    });
+                }
+            }
+
             let dir = state_clone.tenant_dir(&tid);
             let is_new_dir = !dir.exists();
             if is_new_dir && state_clone.count_existing_tenants() >= state_clone.config.max_tenants
             {
-                return Err("cloud hub tenant capacity reached".into());
+                return Err(ProvisionError::CapacityReached);
             }
             private_directory(&dir)?;
             let mut store = Store::open(&dir)?;
@@ -236,13 +291,6 @@ pub(in crate::cloud) async fn handle_provision(
                 (Some(token), Some(vault_id))
             };
 
-            let mut control = state_clone.open_control()?;
-            let now = now_seconds();
-            // Always persist verified StoreKit subscription state (even for unlinked tenants)
-            // so expiry, billing grace, and ASSN v2 revocations are strictly enforced.
-            if let Some(sub_event) = subscription_event {
-                let _ = control.apply_subscription_event(sub_event, now, leeway)?;
-            }
             let mut linked_account_id: Option<String> = None;
             if let Some(ref apple) = verified_apple {
                 let account = control.upsert_oauth_account(
@@ -282,13 +330,27 @@ pub(in crate::cloud) async fn handle_provision(
                 owner_vault_id.as_deref(),
                 state_clone.config.default_quota_bytes,
             )?;
-            Ok((paired_token, linked_account_id))
-        })
-        .await;
+            Ok(ProvisionOutcome {
+                paired_token,
+                linked_account_id,
+                affected_tenants,
+            })
+        },
+    )
+    .await;
 
     let endpoint = format!("{}/t/{tenant_id}", state.config.public_url);
     match outcome {
-        Ok(Ok((Some(token), linked_account_id))) => {
+        Ok(Ok(ProvisionOutcome {
+            paired_token: Some(token),
+            linked_account_id,
+            affected_tenants,
+        })) => {
+            if !affected_tenants.is_empty() {
+                state
+                    .notify_tenants_of_policy_change(affected_tenants)
+                    .await;
+            }
             state.policy_cache.invalidate_tenant(&tenant_id);
             let _ = state.get_or_load_tenant_service(&tenant_id);
             (
@@ -306,7 +368,16 @@ pub(in crate::cloud) async fn handle_provision(
             )
                 .into_response()
         }
-        Ok(Ok((None, linked_account_id))) => {
+        Ok(Ok(ProvisionOutcome {
+            paired_token: None,
+            linked_account_id,
+            affected_tenants,
+        })) => {
+            if !affected_tenants.is_empty() {
+                state
+                    .notify_tenants_of_policy_change(affected_tenants)
+                    .await;
+            }
             state.policy_cache.invalidate_tenant(&tenant_id);
             (
                 StatusCode::OK,
@@ -325,14 +396,15 @@ pub(in crate::cloud) async fn handle_provision(
             )
                 .into_response()
         }
-        Ok(Err(err)) if err.to_string().contains("capacity") => cloud_err(
+        Ok(Err(ProvisionError::Revoked { revoked_at })) => {
+            access_denied_response(&TenantWriteAccess::Revoked { revoked_at })
+        }
+        Ok(Err(ProvisionError::CapacityReached)) => cloud_err(
             StatusCode::SERVICE_UNAVAILABLE,
             "cloud hub tenant capacity reached",
         ),
-        Ok(Err(err)) if err.to_string().contains("Account limit reached") => {
-            cloud_err(StatusCode::CONFLICT, err.to_string())
-        }
-        _ => cloud_err(
+        Ok(Err(ProvisionError::AccountLimitReached(msg))) => cloud_err(StatusCode::CONFLICT, msg),
+        Ok(Err(ProvisionError::Other(_))) | Err(_) => cloud_err(
             StatusCode::INTERNAL_SERVER_ERROR,
             "could not provision cloud hub tenant",
         ),
