@@ -1,18 +1,23 @@
-use flate2::read::GzDecoder;
+mod archive;
+#[cfg(test)]
+mod tests;
+
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
 use std::fs;
-use std::io::{Cursor, Read};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
-use tar::Archive;
+
+#[allow(unused_imports)]
+pub use archive::{atomic_replace_binary, sha256_hex, verify_sha256};
+
+use archive::install_verified_archive;
 
 pub const DEFAULT_MANIFEST_URL: &str = "https://updates.homeberry.app/hub/manifest.json";
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
-const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
+pub(super) const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum UpdaterError {
@@ -284,114 +289,6 @@ pub fn evaluate_manifest(
     }
 }
 
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-pub fn verify_sha256(bytes: &[u8], expected_hex: &str) -> Result<(), UpdaterError> {
-    let actual = sha256_hex(bytes);
-    let expected = expected_hex.trim().to_ascii_lowercase();
-    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(UpdaterError::InvalidDigest);
-    }
-    if actual != expected {
-        return Err(UpdaterError::DigestMismatch { expected, actual });
-    }
-    Ok(())
-}
-
-fn extract_hub_binary_from_tar_gz(archive_bytes: &[u8], dest: &Path) -> Result<(), UpdaterError> {
-    let decoder = GzDecoder::new(Cursor::new(archive_bytes));
-    let mut archive = Archive::new(decoder);
-    let entries = archive.entries().map_err(|e| {
-        UpdaterError::InvalidArchive(format!("Failed to read release archive: {e}"))
-    })?;
-
-    for entry_res in entries {
-        let entry = entry_res.map_err(|e| {
-            UpdaterError::InvalidArchive(format!("Corrupt entry in release archive: {e}"))
-        })?;
-        if !entry.header().entry_type().is_file() {
-            continue;
-        }
-        let path = entry.path().map_err(|e| {
-            UpdaterError::InvalidArchive(format!("Invalid archive entry path: {e}"))
-        })?;
-        // Accept only top-level `homeberry-hub` or `./homeberry-hub` regular file entries.
-        let normalized = path.strip_prefix(".").unwrap_or(path.as_ref());
-        if normalized == Path::new("homeberry-hub") {
-            let mut limited = entry.take((MAX_ARCHIVE_BYTES + 1) as u64);
-            let mut bytes = Vec::new();
-            limited.read_to_end(&mut bytes).map_err(|e| {
-                UpdaterError::InvalidArchive(format!("Could not extract release binary: {e}"))
-            })?;
-            if bytes.len() > MAX_ARCHIVE_BYTES {
-                return Err(UpdaterError::InvalidArchive(
-                    "Extracted binary exceeds maximum permitted size.".into(),
-                ));
-            }
-            fs::write(dest, &bytes)
-                .map_err(|e| UpdaterError::Io(format!("Could not write extracted binary: {e}")))?;
-            return Ok(());
-        }
-    }
-    Err(UpdaterError::InvalidArchive(
-        "Release archive did not contain a `homeberry-hub` binary.".into(),
-    ))
-}
-
-pub fn atomic_replace_binary(current_exe: &Path, new_binary: &Path) -> Result<(), UpdaterError> {
-    let meta = fs::metadata(new_binary)
-        .map_err(|e| UpdaterError::Io(format!("Extracted binary missing: {e}")))?;
-    if meta.len() < 1024 {
-        return Err(UpdaterError::InvalidArchive(
-            "Extracted binary is unexpectedly small; aborting update.".into(),
-        ));
-    }
-    let dir = current_exe
-        .parent()
-        .ok_or_else(|| UpdaterError::Io("Cannot determine installation directory.".into()))?;
-    let file_name = current_exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("homeberry-hub");
-
-    let staged = dir.join(format!(".{file_name}.new"));
-    let backup = dir.join(format!(".{file_name}.prev"));
-
-    fs::copy(new_binary, &staged).map_err(|e| {
-        UpdaterError::Io(format!(
-            "Could not stage new binary into {}: {e}",
-            dir.display()
-        ))
-    })?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&staged, fs::Permissions::from_mode(0o755)).map_err(|e| {
-            UpdaterError::Io(format!("Could not mark staged binary executable: {e}"))
-        })?;
-    }
-
-    // Keep a rollback copy of the previously running binary.
-    let _ = fs::copy(current_exe, &backup);
-
-    if let Err(err) = fs::rename(&staged, current_exe) {
-        let _ = fs::remove_file(&staged);
-        return Err(UpdaterError::Io(format!(
-            "Atomic binary replacement failed: {err}"
-        )));
-    }
-    Ok(())
-}
-
 pub async fn apply_update_async(
     override_url: Option<&str>,
     force: bool,
@@ -427,24 +324,6 @@ pub async fn apply_update_async(
         version: check.latest_version,
         restarting: true,
     })
-}
-
-fn install_verified_archive(
-    current_exe: &Path,
-    archive_bytes: &[u8],
-) -> Result<PathBuf, UpdaterError> {
-    let temp_dir = env::temp_dir().join(format!("homeberry-hub-update-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&temp_dir);
-    fs::create_dir_all(&temp_dir)
-        .map_err(|e| UpdaterError::Io(format!("Could not create temp update directory: {e}")))?;
-
-    let extracted = temp_dir.join("homeberry-hub");
-    let result = extract_hub_binary_from_tar_gz(archive_bytes, &extracted)
-        .and_then(|()| atomic_replace_binary(current_exe, &extracted));
-
-    let _ = fs::remove_dir_all(&temp_dir);
-    result?;
-    Ok(current_exe.to_path_buf())
 }
 
 pub fn apply_update(
@@ -520,119 +399,4 @@ pub fn run_cli(args: &[String]) -> homeberry_hub::Result<()> {
         "Restart the Hub service if it is running in the background (e.g. `sudo systemctl restart prism-hub` or `homeberry-hub status`)."
     );
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use flate2::{Compression, write::GzEncoder};
-
-    #[test]
-    fn semantic_version_comparison_handles_tags_and_prereleases() {
-        assert!(is_newer_version("0.1.0", "0.1.1"));
-        assert!(is_newer_version("0.1.0", "v0.2.0"));
-        assert!(is_newer_version("0.1.9", "hub-v1.0.0"));
-        assert!(!is_newer_version("0.1.0", "0.1.0"));
-        assert!(!is_newer_version("0.2.0", "0.1.9"));
-        assert!(!is_newer_version("0.1.0", "not-a-version"));
-    }
-
-    #[test]
-    fn sha256_verification_accepts_exact_match_and_rejects_mismatch() {
-        let payload = b"homeberry-hub-release-archive";
-        let digest = sha256_hex(payload);
-        assert!(verify_sha256(payload, &digest).is_ok());
-        assert!(verify_sha256(payload, &digest.to_uppercase()).is_ok());
-        assert!(verify_sha256(b"tampered", &digest).is_err());
-        assert!(verify_sha256(payload, "short").is_err());
-    }
-
-    #[test]
-    fn evaluate_manifest_selects_matching_target() {
-        let mut targets = BTreeMap::new();
-        targets.insert(
-            "aarch64-unknown-linux-gnu".to_owned(),
-            UpdateTargetAsset {
-                url: "https://example.com/hub-arm64.tar.gz".to_owned(),
-                sha256: "a".repeat(64),
-            },
-        );
-        let manifest = UpdateManifest {
-            version: "0.2.0".to_owned(),
-            tag: Some("hub-v0.2.0".to_owned()),
-            published_at: Some("2026-11-28T18:00:00Z".to_owned()),
-            notes: Some("Mobile UI + IoT updater".to_owned()),
-            targets,
-        };
-        let res = evaluate_manifest(
-            &manifest,
-            "0.1.0",
-            "aarch64-unknown-linux-gnu",
-            DEFAULT_MANIFEST_URL,
-            None,
-        );
-        assert!(res.update_available);
-        assert!(res.target_supported);
-        assert_eq!(
-            res.download_url.as_deref(),
-            Some("https://example.com/hub-arm64.tar.gz")
-        );
-    }
-
-    #[test]
-    fn atomic_replace_creates_backup_and_swaps_binary() {
-        let dir = tempfile::tempdir().unwrap();
-        let current = dir.path().join("homeberry-hub");
-        let incoming = dir.path().join("incoming-hub");
-        let old_bytes = vec![b'O'; 2048];
-        let new_bytes = vec![b'N'; 2048];
-        fs::write(&current, &old_bytes).unwrap();
-        fs::write(&incoming, &new_bytes).unwrap();
-
-        atomic_replace_binary(&current, &incoming).unwrap();
-
-        assert_eq!(fs::read(&current).unwrap(), new_bytes);
-        assert_eq!(
-            fs::read(dir.path().join(".homeberry-hub.prev")).unwrap(),
-            old_bytes
-        );
-        assert!(!dir.path().join(".homeberry-hub.new").exists());
-    }
-
-    #[test]
-    fn extract_hub_binary_reads_in_process_tar_gz_and_rejects_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let payload = vec![b'H'; 2048];
-        let mut tar_gz = Vec::new();
-        {
-            let encoder = GzEncoder::new(&mut tar_gz, Compression::default());
-            let mut builder = tar::Builder::new(encoder);
-            let mut header = tar::Header::new_gnu();
-            header.set_size(payload.len() as u64);
-            header.set_mode(0o755);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, "homeberry-hub", payload.as_slice())
-                .unwrap();
-            builder.into_inner().unwrap().finish().unwrap();
-        }
-        let dest = dir.path().join("extracted");
-        extract_hub_binary_from_tar_gz(&tar_gz, &dest).unwrap();
-        assert_eq!(fs::read(&dest).unwrap(), payload);
-
-        let mut empty_tar_gz = Vec::new();
-        {
-            let encoder = GzEncoder::new(&mut empty_tar_gz, Compression::default());
-            let builder = tar::Builder::new(encoder);
-            builder.into_inner().unwrap().finish().unwrap();
-        }
-        assert!(extract_hub_binary_from_tar_gz(&empty_tar_gz, &dest).is_err());
-    }
-
-    #[test]
-    fn validate_fetch_url_requires_https_except_loopback() {
-        assert!(validate_fetch_url("https://updates.homeberry.app/manifest.json").is_ok());
-        assert!(validate_fetch_url("http://127.0.0.1:8080/manifest.json").is_ok());
-        assert!(validate_fetch_url("http://updates.homeberry.app/manifest.json").is_err());
-    }
 }
