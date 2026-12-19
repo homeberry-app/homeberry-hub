@@ -18,9 +18,9 @@
 
 use crate::cloud_control::{
     AccountEntitlement, CloudAccount, CloudHubRecord, CloudSessionInfo, ControlStore,
-    DEFAULT_HUB_QUOTA_BYTES, DEFAULT_WEBHOOK_LEEWAY_SECONDS, EntitlementStatus, HubRole,
-    MAX_HUBS_PER_ACCOUNT, SubscriptionApplyStatus, SubscriptionEvent, TenantPolicySnapshot,
-    TenantWriteAccess,
+    DEFAULT_HUB_QUOTA_BYTES, DEFAULT_WEBHOOK_LEEWAY_SECONDS, DeletedAccountRecord,
+    EntitlementStatus, HubRole, MAX_HUBS_PER_ACCOUNT, SubscriptionApplyStatus, SubscriptionEvent,
+    TenantPolicySnapshot, TenantWriteAccess,
 };
 use crate::cloud_oauth::{
     AppleOAuthConfig, AppleOAuthProvider, OAuthProvider, VerifiedOAuthIdentity, pkce_s256,
@@ -31,7 +31,7 @@ use axum::{
     extract::{Path as AxumPath, Query, Request, State},
     http::{Method, StatusCode, Uri, header},
     response::{IntoResponse, Response},
-    routing::{any, get, patch, post},
+    routing::{any, delete, get, patch, post},
 };
 use base64::{
     Engine as _,
@@ -77,6 +77,8 @@ const POLICY_CACHE_ACTIVE_TTL: Duration = Duration::from_secs(60);
 const POLICY_CACHE_DENIED_TTL: Duration = Duration::from_secs(15);
 const POLICY_CACHE_MAX_ENTRIES: usize = 4096;
 const CLOUD_SESSION_COOKIE: &str = "homeberry_cloud_session";
+const MIN_HUB_QUOTA_BYTES: i64 = 16 * 1024 * 1024; // 16 MiB floor for env overrides
+const MAX_HUB_QUOTA_BYTES: i64 = 1024 * 1024 * 1024 * 1024; // 1 TiB ceiling for env overrides
 const CLOUD_CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self' https://appleid.apple.com";
 
 #[derive(Clone, Debug)]
@@ -92,6 +94,7 @@ pub struct CloudConfig {
     pub invite_codes: Vec<String>,
     pub admin_subs: Vec<String>,
     pub max_tenants: usize,
+    pub default_quota_bytes: i64,
     pub apple_oauth: AppleOAuthConfig,
 }
 
@@ -168,6 +171,9 @@ impl CloudConfig {
             .and_then(|v| v.parse().ok())
             .unwrap_or(4096);
 
+        let default_quota_bytes =
+            parse_default_quota_bytes(non_empty_env("CLOUD_DEFAULT_QUOTA_BYTES").as_deref());
+
         let apple_oauth = AppleOAuthConfig::from_env(&public_url, &allowed_bundle_ids);
 
         Ok(Self {
@@ -182,9 +188,16 @@ impl CloudConfig {
             invite_codes,
             admin_subs,
             max_tenants,
+            default_quota_bytes,
             apple_oauth,
         })
     }
+}
+
+fn parse_default_quota_bytes(raw: Option<&str>) -> i64 {
+    raw.and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(DEFAULT_HUB_QUOTA_BYTES)
+        .clamp(MIN_HUB_QUOTA_BYTES, MAX_HUB_QUOTA_BYTES)
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -991,7 +1004,7 @@ impl CloudState {
                 rate_limiter: Arc::new(crate::gateway::TenantRateLimiter::default()),
                 relay_connector: crate::relay_connector::RelayConnectorManager::new(&dir),
             },
-            tenant_quota_bytes: Some(DEFAULT_HUB_QUOTA_BYTES),
+            tenant_quota_bytes: Some(self.config.default_quota_bytes),
             access_checker: Some(access_checker),
         };
         let mut guard = self.runtimes.write().unwrap_or_else(|e| e.into_inner());
@@ -1018,6 +1031,84 @@ impl CloudState {
                 .relay_bus
                 .notify_access_changed("hub_deleted", "deleted", None);
         }
+    }
+
+    fn purge_tenant_runtime_and_dir(&self, tenant_id: &str) -> Result<()> {
+        self.remove_tenant_runtime(tenant_id);
+        if is_safe_tenant_path_segment(tenant_id) {
+            let dir = self.tenant_dir(tenant_id);
+            if dir.exists() {
+                fs::remove_dir_all(&dir)?;
+            }
+        }
+        self.remove_tenant_runtime(tenant_id);
+        Ok(())
+    }
+
+    fn finish_account_deletion(
+        &self,
+        record: DeletedAccountRecord,
+    ) -> Result<DeletedAccountRecord> {
+        let mut first_err: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+        for tid in &record.deleted_tenant_ids {
+            if let Err(err) = self.purge_tenant_runtime_and_dir(tid)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        for (tid, vid) in &record.revoked_member_devices {
+            if is_safe_tenant_path_segment(tid) {
+                let dir = self.tenant_dir(tid);
+                if dir.is_dir()
+                    && let Ok(mut store) = Store::open(&dir)
+                {
+                    let _ = store.revoke(vid);
+                }
+            }
+            if let Some(service) = self
+                .runtimes
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(tid)
+                .cloned()
+            {
+                service.gateway.relay_bus.notify_device_revoked(vid);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(record)
+    }
+
+    fn delete_account_blocking(&self, account_id: &str) -> Result<DeletedAccountRecord> {
+        let record = {
+            let mut control = self.open_control()?;
+            control.delete_account(account_id)?
+        };
+        if !record.deleted_account {
+            return Ok(record);
+        }
+        self.finish_account_deletion(record)
+    }
+
+    fn delete_oauth_account_blocking(
+        &self,
+        provider: &str,
+        subject: &str,
+    ) -> Result<DeletedAccountRecord> {
+        let record = {
+            let mut control = self.open_control()?;
+            let Some(account_id) = control.find_account_id_by_oauth(provider, subject)? else {
+                return Ok(DeletedAccountRecord::default());
+            };
+            control.delete_account(&account_id)?
+        };
+        if !record.deleted_account {
+            return Ok(record);
+        }
+        self.finish_account_deletion(record)
     }
 
     /// Resolves a tenant's cached entitlement + storage quota policy, failing closed with `503`
@@ -1180,6 +1271,22 @@ impl CloudState {
             self.cookie_secure_flag()
         )
     }
+}
+
+fn is_safe_tenant_path_segment(tenant_id: &str) -> bool {
+    !tenant_id.is_empty()
+        && tenant_id != "."
+        && tenant_id != ".."
+        && !tenant_id.contains(['/', '\\'])
+}
+
+fn delete_account_json(record: &DeletedAccountRecord) -> serde_json::Value {
+    serde_json::json!({
+        "ok": true,
+        "deleted_account": record.deleted_account,
+        "deleted_hubs": record.deleted_tenant_ids.len() as u64,
+        "removed_memberships": record.removed_memberships,
+    })
 }
 
 fn cloud_err(status: StatusCode, error: impl Into<String>) -> Response {
@@ -1405,7 +1512,7 @@ async fn handle_mode(State(state): State<CloudState>) -> Json<serde_json::Value>
         "version": env!("CARGO_PKG_VERSION"),
         "public_url": state.config.public_url,
         "max_hubs_per_account": MAX_HUBS_PER_ACCOUNT,
-        "default_quota_bytes": DEFAULT_HUB_QUOTA_BYTES,
+        "default_quota_bytes": state.config.default_quota_bytes,
         "apple_storekit2": true,
         "invite_enabled": !state.config.invite_codes.is_empty(),
         "oauth_providers": [state.apple_oauth.info()],
@@ -1934,13 +2041,14 @@ async fn handle_provision(
                 }
                 linked_account_id = Some(account.id);
             }
-            control.register_hub_with_metadata(
+            control.register_hub_with_metadata_and_quota(
                 &tid,
                 &hub_name,
                 linked_account_id.as_deref(),
                 entitlement_tx_hash.as_deref(),
                 Some(entitlement_source),
                 owner_vault_id.as_deref(),
+                state_clone.config.default_quota_bytes,
             )?;
             Ok((paired_token, linked_account_id))
         })
@@ -2128,13 +2236,14 @@ async fn handle_apple_native_auth(
                         let verified_tx_hash = verified_tx
                             .as_ref()
                             .map(|t| digest(t.original_transaction_id.as_bytes()));
-                        if let Ok(linked) = control.register_hub_with_metadata(
+                        if let Ok(linked) = control.register_hub_with_metadata_and_quota(
                             tid,
                             &name,
                             Some(&account.id),
                             verified_tx_hash.as_deref(),
                             None,
                             Some(&vault_id),
+                            state_clone.config.default_quota_bytes,
                         ) {
                             affected_tenants.push(tid.to_owned());
                             // Only inherit the hub's real underlying entitlement when this account
@@ -2233,6 +2342,43 @@ async fn handle_cloud_discover(
     match result {
         Ok(Ok(hubs)) => Json(serde_json::json!({ "ok": true, "hubs": hubs })).into_response(),
         _ => cloud_err(StatusCode::INTERNAL_SERVER_ERROR, "discovery failed"),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeleteAccountRequest {
+    identity_token: String,
+    #[serde(default)]
+    nonce: Option<String>,
+}
+
+/// Native iOS/iPadOS/macOS Sign in with Apple account deletion (idempotent when absent).
+async fn handle_native_delete_account(
+    State(state): State<CloudState>,
+    Json(req): Json<DeleteAccountRequest>,
+) -> Response {
+    let Ok(identity) = state
+        .apple_oauth
+        .verify_id_token(&req.identity_token, req.nonce.as_deref())
+        .await
+    else {
+        return cloud_err(
+            StatusCode::UNAUTHORIZED,
+            "Sign in with Apple verification failed",
+        );
+    };
+    let state_clone = state.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        state_clone.delete_oauth_account_blocking(&identity.provider, &identity.subject)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(record)) => Json(delete_account_json(&record)).into_response(),
+        _ => cloud_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not delete account",
+        ),
     }
 }
 
@@ -2380,13 +2526,14 @@ async fn handle_native_create_hub(
             token: token.clone(),
             name: device_name,
         })?;
-        let record = control.register_hub_with_metadata(
+        let record = control.register_hub_with_metadata_and_quota(
             &tid,
             &hub_name,
             Some(&account.id),
             tx_hash_opt.as_deref(),
             Some(&entitlement.source),
             Some(&vault_id),
+            state_clone.config.default_quota_bytes,
         )?;
         Ok((record, token))
     })
@@ -2565,7 +2712,7 @@ async fn handle_cloud_me(State(state): State<CloudState>, request: Request) -> R
             "owned_hub_count": owned_count,
             "max_hubs_per_account": MAX_HUBS_PER_ACCOUNT,
             "shared_bytes_used": total_bytes,
-            "shared_quota_bytes": DEFAULT_HUB_QUOTA_BYTES,
+            "shared_quota_bytes": state_clone.config.default_quota_bytes,
             "invite_enabled": !state_clone.config.invite_codes.is_empty(),
             "hubs": hubs,
         }))
@@ -2575,6 +2722,31 @@ async fn handle_cloud_me(State(state): State<CloudState>, request: Request) -> R
     match result {
         Ok(Ok(val)) => Json(val).into_response(),
         _ => cloud_err(StatusCode::INTERNAL_SERVER_ERROR, "could not load account"),
+    }
+}
+
+async fn handle_cloud_delete_me(State(state): State<CloudState>, request: Request) -> Response {
+    let (session, _) = match require_session(&state, request.headers(), true).await {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let state_clone = state.clone();
+    let account_id = session.account_id.clone();
+    let result =
+        tokio::task::spawn_blocking(move || state_clone.delete_account_blocking(&account_id)).await;
+
+    match result {
+        Ok(Ok(record)) => {
+            let mut resp = (StatusCode::OK, Json(delete_account_json(&record))).into_response();
+            if let Ok(val) = header::HeaderValue::from_str(&state.clear_session_cookie()) {
+                resp.headers_mut().insert(header::SET_COOKIE, val);
+            }
+            resp
+        }
+        _ => cloud_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "could not delete account",
+        ),
     }
 }
 
@@ -2683,13 +2855,14 @@ async fn handle_cloud_create_hub(State(state): State<CloudState>, request: Reque
             name: name.clone(),
             accepting_backups: true,
         });
-        control.register_hub_with_metadata(
+        control.register_hub_with_metadata_and_quota(
             &tid,
             &name,
             Some(&account_id),
             None,
             Some(&ent.source),
             None,
+            state_clone.config.default_quota_bytes,
         )
     })
     .await;
@@ -2919,13 +3092,11 @@ async fn handle_cloud_delete_hub(
     let state_clone = state.clone();
     let tid = tenant_id.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<()> {
-        let mut control = state_clone.open_control()?;
-        control.delete_hub(&tid)?;
-        let dir = state_clone.tenant_dir(&tid);
-        if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+        {
+            let mut control = state_clone.open_control()?;
+            control.delete_hub(&tid)?;
         }
-        Ok(())
+        state_clone.purge_tenant_runtime_and_dir(&tid)
     })
     .await;
     match res {
@@ -3957,6 +4128,11 @@ pub fn cloud_router(state: CloudState) -> Router {
             post(handle_apple_native_auth),
         )
         .route("/v1/cloud/discover", post(handle_cloud_discover))
+        .route(
+            "/v1/cloud/account/delete",
+            post(handle_native_delete_account),
+        )
+        .route("/v1/cloud/account", delete(handle_native_delete_account))
         .route("/v1/cloud/hubs/create", post(handle_native_create_hub))
         .route(
             "/v1/cloud/hubs/{tenant_id}/pairing-code",
@@ -3964,7 +4140,10 @@ pub fn cloud_router(state: CloudState) -> Router {
         )
         // Web Dashboard multi-tenant APIs (session cookie + CSRF)
         .route("/api/cloud/logout", post(handle_cloud_logout))
-        .route("/api/cloud/me", get(handle_cloud_me))
+        .route(
+            "/api/cloud/me",
+            get(handle_cloud_me).delete(handle_cloud_delete_me),
+        )
         .route("/api/cloud/redeem-invite", post(handle_cloud_redeem_invite))
         .route("/api/cloud/hubs", post(handle_cloud_create_hub))
         .route(
@@ -4134,6 +4313,7 @@ mod tests {
             invite_codes: vec!["beta-family-invite".to_owned()],
             admin_subs: vec!["owner-sub-1".to_owned()],
             max_tenants: 16,
+            default_quota_bytes: DEFAULT_HUB_QUOTA_BYTES,
             apple_oauth: AppleOAuthConfig {
                 team_id: None,
                 key_id: None,
@@ -5976,5 +6156,397 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r3.status(), StatusCode::INSUFFICIENT_STORAGE);
+    }
+
+    #[test]
+    fn default_quota_env_parser_enforces_safe_bounds() {
+        assert_eq!(parse_default_quota_bytes(None), DEFAULT_HUB_QUOTA_BYTES);
+        assert_eq!(
+            parse_default_quota_bytes(Some("not-a-number")),
+            DEFAULT_HUB_QUOTA_BYTES
+        );
+        assert_eq!(parse_default_quota_bytes(Some("0")), MIN_HUB_QUOTA_BYTES);
+        assert_eq!(parse_default_quota_bytes(Some("-42")), MIN_HUB_QUOTA_BYTES);
+        assert_eq!(parse_default_quota_bytes(Some("1024")), MIN_HUB_QUOTA_BYTES);
+        assert_eq!(
+            parse_default_quota_bytes(Some("268435456")),
+            256 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_default_quota_bytes(Some("9999999999999999")),
+            MAX_HUB_QUOTA_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn web_delete_account_enforces_auth_csrf_wipes_owned_hub_and_preserves_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = test_config(dir.path());
+        cfg.default_quota_bytes = 256 * 1024 * 1024;
+        let state = CloudState::new(cfg).unwrap();
+        state
+            .apple_oauth
+            .jwks
+            .set_test_jwks(crate::cloud_oauth::JwkSet { keys: vec![] });
+        let mut app = cloud_router(state.clone());
+
+        // /api/mode reflects the configured default quota override.
+        let mode_resp = app
+            .call(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/mode")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mode_resp.status(), StatusCode::OK);
+        let mode_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(mode_resp.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(mode_json["default_quota_bytes"], 256 * 1024 * 1024);
+
+        let (alice_cookie, alice_csrf, bob_cookie, alice_tid, bob_tid, alice_dev_on_bob) = {
+            let mut control = state.open_control().unwrap();
+            let alice = control
+                .upsert_oauth_account("apple", "sub-alice-del", Some("Alice"), None)
+                .unwrap();
+            let bob = control
+                .upsert_oauth_account("apple", "sub-bob-keep", Some("Bob"), None)
+                .unwrap();
+            control
+                .set_entitlement(&alice.id, EntitlementStatus::Active, "invite", None, None)
+                .unwrap();
+            control
+                .set_entitlement(&bob.id, EntitlementStatus::Active, "invite", None, None)
+                .unwrap();
+
+            let alice_tid = derive_tenant_id(&state.config.tenant_secret, "test", "alice-hub");
+            let bob_tid = derive_tenant_id(&state.config.tenant_secret, "test", "bob-hub");
+            private_directory(&state.tenant_dir(&alice_tid)).unwrap();
+            private_directory(&state.tenant_dir(&bob_tid)).unwrap();
+            let mut alice_store = Store::open(&state.tenant_dir(&alice_tid)).unwrap();
+            alice_store
+                .configure(HubConfig {
+                    name: "Alice Hub".into(),
+                    accepting_backups: true,
+                })
+                .unwrap();
+
+            let mut bob_store = Store::open(&state.tenant_dir(&bob_tid)).unwrap();
+            bob_store
+                .configure(HubConfig {
+                    name: "Bob Hub".into(),
+                    accepting_backups: true,
+                })
+                .unwrap();
+            let (inv_a, _) = bob_store.create_pairing().unwrap();
+            let alice_dev_tok = "a".repeat(64);
+            let alice_vid_on_bob = bob_store
+                .pair(PairRequest {
+                    invitation: inv_a,
+                    token: alice_dev_tok.clone(),
+                    name: "Alice iPhone".into(),
+                })
+                .unwrap();
+
+            control
+                .register_hub_with_metadata_and_quota(
+                    &alice_tid,
+                    "Alice Hub",
+                    Some(&alice.id),
+                    None,
+                    Some("invite"),
+                    None,
+                    state.config.default_quota_bytes,
+                )
+                .unwrap();
+            control
+                .register_hub_with_metadata(
+                    &bob_tid,
+                    "Bob Hub",
+                    Some(&bob.id),
+                    None,
+                    Some("invite"),
+                    None,
+                )
+                .unwrap();
+            let member_inv = control
+                .create_member_invite(&bob_tid, HubRole::Member, "Alice", &bob.id)
+                .unwrap();
+            control
+                .accept_member_invite(&member_inv.code, &alice.id)
+                .unwrap();
+            control
+                .link_device_to_account(&bob_tid, &alice_vid_on_bob, &alice.id)
+                .unwrap();
+
+            let (atok, asess) = control.create_session(&alice.id).unwrap();
+            let (btok, _) = control.create_session(&bob.id).unwrap();
+            (
+                format!("{CLOUD_SESSION_COOKIE}={atok}"),
+                asess.csrf_token,
+                format!("{CLOUD_SESSION_COOKIE}={btok}"),
+                alice_tid,
+                bob_tid,
+                alice_dev_tok,
+            )
+        };
+
+        // Load both tenant runtimes to verify Alice's runtime is evicted while Bob's stays.
+        let alice_svc = state.get_or_load_tenant_service(&alice_tid).unwrap();
+        let bob_svc = state.get_or_load_tenant_service(&bob_tid).unwrap();
+        assert!(state.tenant_dir(&alice_tid).is_dir());
+
+        // 1. Unauthenticated -> 401.
+        let unauth = app
+            .call(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri("/api/cloud/me")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Missing CSRF -> 403.
+        let no_csrf = app
+            .call(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri("/api/cloud/me")
+                    .header(header::COOKIE, &alice_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_csrf.status(), StatusCode::FORBIDDEN);
+
+        // 3. Invalid CSRF -> 403.
+        let bad_csrf = app
+            .call(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri("/api/cloud/me")
+                    .header(header::COOKIE, &alice_cookie)
+                    .header("x-csrf-token", "wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_csrf.status(), StatusCode::FORBIDDEN);
+
+        // 4. Authenticated + valid CSRF -> 200, clears cookie, wipes Alice's hub, keeps Bob's.
+        let del = app
+            .call(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri("/api/cloud/me")
+                    .header(header::COOKIE, &alice_cookie)
+                    .header("x-csrf-token", &alice_csrf)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del.status(), StatusCode::OK);
+        let set_cookie = del
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        assert!(set_cookie.contains(&format!("{CLOUD_SESSION_COOKIE}=;")));
+        assert!(set_cookie.contains("Max-Age=0"));
+        let del_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(del.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(
+            del_json,
+            serde_json::json!({
+                "ok": true,
+                "deleted_account": true,
+                "deleted_hubs": 1,
+                "removed_memberships": 1,
+            })
+        );
+
+        assert!(!state.tenant_dir(&alice_tid).exists());
+        assert!(
+            !alice_svc
+                .gateway
+                .alive
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert!(state.get_or_load_tenant_service(&alice_tid).is_none());
+
+        // Bob's hub and runtime remain intact, with Alice's membership and device token removed.
+        assert!(state.tenant_dir(&bob_tid).is_dir());
+        assert!(
+            bob_svc
+                .gateway
+                .alive
+                .load(std::sync::atomic::Ordering::SeqCst)
+        );
+        let mut bob_store = Store::open(&state.tenant_dir(&bob_tid)).unwrap();
+        assert!(bob_store.authorize(&alice_dev_on_bob).unwrap().is_none());
+
+        let alice_after = app
+            .call(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/cloud/me")
+                    .header(header::COOKIE, &alice_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice_after.status(), StatusCode::UNAUTHORIZED);
+
+        let bob_me = app
+            .call(
+                axum::http::Request::builder()
+                    .method("GET")
+                    .uri("/api/cloud/me")
+                    .header(header::COOKIE, &bob_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bob_me.status(), StatusCode::OK);
+        let bob_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(bob_me.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(bob_json["hubs"].as_array().unwrap().len(), 1);
+        assert_eq!(bob_json["shared_quota_bytes"], 256 * 1024 * 1024);
+
+        // 5. Creating a new hub via /api/cloud/hubs inherits default_quota_bytes.
+        let bob_csrf = bob_json["csrf_token"].as_str().unwrap().to_owned();
+        let created = app
+            .call(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/cloud/hubs")
+                    .header(header::COOKIE, &bob_cookie)
+                    .header("x-csrf-token", &bob_csrf)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"name":"Cabin"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(created.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(created_json["hub"]["quota_bytes"], 256 * 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn native_delete_account_rejects_invalid_token_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = CloudState::new(test_config(dir.path())).unwrap();
+        state
+            .apple_oauth
+            .jwks
+            .set_test_jwks(crate::cloud_oauth::JwkSet { keys: vec![] });
+        let mut app = cloud_router(state.clone());
+
+        // Invalid token -> 401 on both POST /v1/cloud/account/delete and DELETE /v1/cloud/account.
+        let post_bad = app
+            .call(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/cloud/account/delete")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"identity_token":"not-a-jwt","nonce":"raw-nonce"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_bad.status(), StatusCode::UNAUTHORIZED);
+
+        let fake_header = BASE64URL.encode(r#"{"alg":"RS256","kid":"missing"}"#);
+        let fake_payload = BASE64URL
+            .encode(r#"{"iss":"https://appleid.apple.com","aud":"x","sub":"u1","exp":9999999999}"#);
+        let fake_jwt = format!("{fake_header}.{fake_payload}.{}", BASE64URL.encode(b"sig"));
+        let del_bad = app
+            .call(
+                axum::http::Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/cloud/account")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "identity_token": fake_jwt,
+                            "nonce": "raw-nonce",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_bad.status(), StatusCode::UNAUTHORIZED);
+
+        // Missing account -> idempotent deleted_account: false.
+        let missing = state
+            .delete_oauth_account_blocking("apple", "never-existed-sub")
+            .unwrap();
+        assert_eq!(
+            delete_account_json(&missing),
+            serde_json::json!({
+                "ok": true,
+                "deleted_account": false,
+                "deleted_hubs": 0,
+                "removed_memberships": 0,
+            })
+        );
+
+        // Existing account with owned hub -> deleted, then second call returns deleted_account: false.
+        let tid = derive_tenant_id(&state.config.tenant_secret, "test", "native-user-hub");
+        private_directory(&state.tenant_dir(&tid)).unwrap();
+        {
+            let mut control = state.open_control().unwrap();
+            let user = control
+                .upsert_oauth_account("apple", "native-sub-1", Some("Alex"), None)
+                .unwrap();
+            control
+                .register_hub_with_metadata(&tid, "Alex Hub", Some(&user.id), None, None, None)
+                .unwrap();
+        }
+        assert!(state.tenant_dir(&tid).is_dir());
+
+        let first = state
+            .delete_oauth_account_blocking("apple", "native-sub-1")
+            .unwrap();
+        assert_eq!(
+            delete_account_json(&first),
+            serde_json::json!({
+                "ok": true,
+                "deleted_account": true,
+                "deleted_hubs": 1,
+                "removed_memberships": 0,
+            })
+        );
+        assert!(!state.tenant_dir(&tid).exists());
+
+        let second = state
+            .delete_oauth_account_blocking("apple", "native-sub-1")
+            .unwrap();
+        assert_eq!(
+            delete_account_json(&second),
+            serde_json::json!({
+                "ok": true,
+                "deleted_account": false,
+                "deleted_hubs": 0,
+                "removed_memberships": 0,
+            })
+        );
     }
 }

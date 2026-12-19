@@ -127,6 +127,8 @@ pub struct JwkKey {
 pub struct AppleJwksCache {
     inner: Arc<Mutex<Option<(Instant, JwkSet)>>>,
     http: reqwest::Client,
+    #[cfg(test)]
+    test_override: Arc<Mutex<Option<JwkSet>>>,
 }
 
 impl Default for AppleJwksCache {
@@ -144,10 +146,25 @@ impl AppleJwksCache {
         Self {
             inner: Arc::new(Mutex::new(None)),
             http,
+            #[cfg(test)]
+            test_override: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_test_jwks(&self, set: JwkSet) {
+        if let Ok(mut guard) = self.test_override.lock() {
+            *guard = Some(set);
         }
     }
 
     pub async fn fetch(&self, force_refresh: bool) -> Result<JwkSet> {
+        #[cfg(test)]
+        if let Ok(guard) = self.test_override.lock()
+            && let Some(ref set) = *guard
+        {
+            return Ok(set.clone());
+        }
         if !force_refresh
             && let Ok(guard) = self.inner.lock()
             && let Some((fetched_at, ref set)) = *guard
@@ -200,6 +217,9 @@ impl AppleOAuthProvider {
         id_token: &str,
         expected_nonce: Option<&str>,
     ) -> Result<VerifiedOAuthIdentity> {
+        if id_token.trim().split('.').count() != 3 {
+            return Err("invalid JWT format".into());
+        }
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

@@ -225,6 +225,14 @@ pub struct CloudSessionInfo {
     pub expires_at: i64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeletedAccountRecord {
+    pub deleted_account: bool,
+    pub deleted_tenant_ids: Vec<String>,
+    pub removed_memberships: u64,
+    pub revoked_member_devices: Vec<(String, String)>,
+}
+
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct OAuthStateRecord {
@@ -394,6 +402,14 @@ struct SessionRow {
     csrf_token: String,
     #[diesel(sql_type = BigInt)]
     expires_at: i64,
+}
+
+#[derive(QueryableByName)]
+struct DeviceLinkRow {
+    #[diesel(sql_type = Text)]
+    tenant_id: String,
+    #[diesel(sql_type = Text)]
+    vault_id: String,
 }
 
 #[derive(QueryableByName)]
@@ -816,7 +832,7 @@ impl ControlStore {
         display_name: Option<&str>,
         email_hint: Option<&str>,
     ) -> Result<CloudAccount> {
-        let subject_hash = digest(format!("{provider}:{subject}").as_bytes());
+        let subject_hash = oauth_subject_hash(provider, subject);
         let clean_name = display_name
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.chars().count() <= 60)
@@ -901,6 +917,109 @@ impl ControlStore {
             email_hint: r.email_hint,
             created_at: r.created_at,
         }))
+    }
+
+    pub fn find_account_id_by_oauth(
+        &mut self,
+        provider: &str,
+        subject: &str,
+    ) -> Result<Option<String>> {
+        let subject_hash = oauth_subject_hash(provider, subject);
+        let row: Option<ScalarText> = diesel::sql_query(
+            "SELECT account_id AS value FROM oauth_identities WHERE provider = ? AND subject_hash = ?",
+        )
+        .bind::<Text, _>(provider)
+        .bind::<Text, _>(&subject_hash)
+        .get_result(&mut self.conn)
+        .optional()?;
+        Ok(row.map(|r| r.value))
+    }
+
+    /// Atomically deletes a Cloud Hub account, every Hub it owns (returning those tenant IDs
+    /// for runtime eviction and on-disk removal), its memberships/device links on Hubs owned by
+    /// other accounts (without deleting those other Hubs), invites it created, web sessions,
+    /// entitlements, and hashed OAuth identity rows. Returns `deleted_account: false` when absent.
+    pub fn delete_account(&mut self, account_id: &str) -> Result<DeletedAccountRecord> {
+        with_busy_retry(|| {
+            self.conn
+                .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
+                    let exists: Option<ScalarText> =
+                        diesel::sql_query("SELECT id AS value FROM accounts WHERE id = ?")
+                            .bind::<Text, _>(account_id)
+                            .get_result(tx)
+                            .optional()?;
+                    if exists.is_none() {
+                        return Ok(DeletedAccountRecord::default());
+                    }
+
+                    let owned_rows: Vec<ScalarText> = diesel::sql_query(
+                        "SELECT tenant_id AS value FROM hubs WHERE owner_account_id = ? ORDER BY created_at ASC",
+                    )
+                    .bind::<Text, _>(account_id)
+                    .load(tx)?;
+                    let deleted_tenant_ids: Vec<String> =
+                        owned_rows.into_iter().map(|r| r.value).collect();
+
+                    // Explicitly delete child rows as well as parent rows so legacy pre-FK
+                    // SQLite databases cannot leave orphan records behind.
+                    for tid in &deleted_tenant_ids {
+                        diesel::sql_query("DELETE FROM hub_memberships WHERE tenant_id = ?")
+                            .bind::<Text, _>(tid)
+                            .execute(tx)?;
+                        diesel::sql_query("DELETE FROM hub_device_links WHERE tenant_id = ?")
+                            .bind::<Text, _>(tid)
+                            .execute(tx)?;
+                        diesel::sql_query("DELETE FROM member_invites WHERE tenant_id = ?")
+                            .bind::<Text, _>(tid)
+                            .execute(tx)?;
+                        diesel::sql_query("DELETE FROM hubs WHERE tenant_id = ?")
+                            .bind::<Text, _>(tid)
+                            .execute(tx)?;
+                    }
+
+                    let removed_memberships = diesel::sql_query(
+                        "DELETE FROM hub_memberships WHERE account_id = ?",
+                    )
+                    .bind::<Text, _>(account_id)
+                    .execute(tx)? as u64;
+
+                    let linked_devices: Vec<DeviceLinkRow> = diesel::sql_query(
+                        "SELECT tenant_id, vault_id FROM hub_device_links WHERE account_id = ?",
+                    )
+                    .bind::<Text, _>(account_id)
+                    .load(tx)?;
+                    let revoked_member_devices = linked_devices
+                        .into_iter()
+                        .map(|r| (r.tenant_id, r.vault_id))
+                        .collect();
+
+                    diesel::sql_query("DELETE FROM hub_device_links WHERE account_id = ?")
+                        .bind::<Text, _>(account_id)
+                        .execute(tx)?;
+                    diesel::sql_query("DELETE FROM member_invites WHERE created_by = ?")
+                        .bind::<Text, _>(account_id)
+                        .execute(tx)?;
+                    diesel::sql_query("DELETE FROM cloud_sessions WHERE account_id = ?")
+                        .bind::<Text, _>(account_id)
+                        .execute(tx)?;
+                    diesel::sql_query("DELETE FROM account_entitlements WHERE account_id = ?")
+                        .bind::<Text, _>(account_id)
+                        .execute(tx)?;
+                    diesel::sql_query("DELETE FROM oauth_identities WHERE account_id = ?")
+                        .bind::<Text, _>(account_id)
+                        .execute(tx)?;
+                    diesel::sql_query("DELETE FROM accounts WHERE id = ?")
+                        .bind::<Text, _>(account_id)
+                        .execute(tx)?;
+
+                    Ok(DeletedAccountRecord {
+                        deleted_account: true,
+                        deleted_tenant_ids,
+                        removed_memberships,
+                        revoked_member_devices,
+                    })
+                })
+        })
     }
 
     pub fn set_entitlement(
@@ -1565,6 +1684,7 @@ impl ControlStore {
         )
     }
 
+    #[allow(dead_code)]
     pub fn register_hub_with_metadata(
         &mut self,
         tenant_id: &str,
@@ -1574,8 +1694,31 @@ impl ControlStore {
         entitlement_source: Option<&str>,
         owner_vault_id: Option<&str>,
     ) -> Result<CloudHubRecord> {
+        self.register_hub_with_metadata_and_quota(
+            tenant_id,
+            name,
+            owner_account_id,
+            storekit_tx_hash,
+            entitlement_source,
+            owner_vault_id,
+            DEFAULT_HUB_QUOTA_BYTES,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_hub_with_metadata_and_quota(
+        &mut self,
+        tenant_id: &str,
+        name: &str,
+        owner_account_id: Option<&str>,
+        storekit_tx_hash: Option<&str>,
+        entitlement_source: Option<&str>,
+        owner_vault_id: Option<&str>,
+        quota_bytes: i64,
+    ) -> Result<CloudHubRecord> {
         let now = now_seconds();
         let clean_name = sanitize_hub_name(name);
+        let initial_quota = quota_bytes.max(1024);
         with_busy_retry(|| {
             self.conn
                 .immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|tx| {
@@ -1755,7 +1898,7 @@ impl ControlStore {
                     .bind::<Text, _>(tenant_id)
                     .bind::<Nullable<Text>, _>(owner_account_id)
                     .bind::<Text, _>(&clean_name)
-                    .bind::<BigInt, _>(DEFAULT_HUB_QUOTA_BYTES)
+                    .bind::<BigInt, _>(initial_quota)
                     .bind::<BigInt, _>(now)
                     .bind::<Nullable<Text>, _>(storekit_tx_hash)
                     .bind::<Nullable<Text>, _>(entitlement_source)
@@ -1782,7 +1925,7 @@ impl ControlStore {
                         name: clean_name.clone(),
                         role: HubRole::Owner,
                         owner_account_id: owner_account_id.map(ToOwned::to_owned),
-                        quota_bytes: DEFAULT_HUB_QUOTA_BYTES,
+                        quota_bytes: initial_quota,
                         created_at: now,
                     })
                 })
@@ -2417,6 +2560,10 @@ fn link_device_tx(
     Ok(())
 }
 
+fn oauth_subject_hash(provider: &str, subject: &str) -> String {
+    digest(format!("{provider}:{subject}").as_bytes())
+}
+
 fn sanitize_hub_name(raw: &str) -> String {
     let trimmed: String = raw
         .trim()
@@ -2724,5 +2871,115 @@ mod tests {
         assert!(policy.access.is_allowed());
         assert_eq!(policy.quota_bytes, DEFAULT_HUB_QUOTA_BYTES);
         assert_eq!(store.list_hubs_for_account("acc-1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_account_removes_owned_hubs_and_other_memberships_atomically() {
+        let dir = tempdir().unwrap();
+        let mut store = ControlStore::open(&dir.path().join("control.sqlite")).unwrap();
+        let alice = store
+            .upsert_oauth_account("apple", "apple-sub-alice", Some("Alice"), None)
+            .unwrap();
+        let bob = store
+            .upsert_oauth_account("apple", "apple-sub-bob", Some("Bob"), None)
+            .unwrap();
+
+        store
+            .set_entitlement(&alice.id, EntitlementStatus::Active, "invite", None, None)
+            .unwrap();
+        store
+            .set_entitlement(&bob.id, EntitlementStatus::Active, "invite", None, None)
+            .unwrap();
+
+        let alice_hub = "1".repeat(64);
+        let bob_hub = "2".repeat(64);
+        let custom_quota = 256 * 1024 * 1024;
+        let created_alice = store
+            .register_hub_with_metadata_and_quota(
+                &alice_hub,
+                "Alice Hub",
+                Some(&alice.id),
+                None,
+                Some("invite"),
+                Some("vault-alice-1"),
+                custom_quota,
+            )
+            .unwrap();
+        assert_eq!(created_alice.quota_bytes, custom_quota);
+
+        store
+            .register_hub_with_metadata(
+                &bob_hub,
+                "Bob Hub",
+                Some(&bob.id),
+                None,
+                Some("invite"),
+                Some("vault-bob-1"),
+            )
+            .unwrap();
+
+        // Bob is a member of Alice's hub; Alice is a co-admin of Bob's hub with a linked device.
+        let inv_bob = store
+            .create_member_invite(&alice_hub, HubRole::Member, "Bob", &alice.id)
+            .unwrap();
+        store.accept_member_invite(&inv_bob.code, &bob.id).unwrap();
+
+        let inv_alice = store
+            .create_member_invite(&bob_hub, HubRole::CoAdmin, "Alice", &bob.id)
+            .unwrap();
+        store
+            .accept_member_invite(&inv_alice.code, &alice.id)
+            .unwrap();
+        store
+            .link_device_to_account(&bob_hub, "vault-alice-on-bob", &alice.id)
+            .unwrap();
+        let pending_by_alice = store
+            .create_member_invite(&bob_hub, HubRole::Member, "Guest", &alice.id)
+            .unwrap();
+
+        let (alice_tok, _) = store.create_session(&alice.id).unwrap();
+        assert_eq!(
+            store
+                .find_account_id_by_oauth("apple", "apple-sub-alice")
+                .unwrap()
+                .as_deref(),
+            Some(alice.id.as_str())
+        );
+
+        let deleted = store.delete_account(&alice.id).unwrap();
+        assert!(deleted.deleted_account);
+        assert_eq!(deleted.deleted_tenant_ids, vec![alice_hub.clone()]);
+        assert_eq!(deleted.removed_memberships, 1);
+        assert_eq!(
+            deleted.revoked_member_devices,
+            vec![(bob_hub.clone(), "vault-alice-on-bob".to_owned())]
+        );
+
+        // Alice, her OAuth mapping, session, and owned hub are all gone.
+        assert!(store.get_account(&alice.id).unwrap().is_none());
+        assert!(
+            store
+                .find_account_id_by_oauth("apple", "apple-sub-alice")
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.validate_session(&alice_tok).unwrap().is_none());
+        assert!(store.list_hubs_for_account(&alice.id).unwrap().is_empty());
+
+        // Bob and Bob's hub remain intact, without Alice or her unredeemed invite.
+        assert!(store.get_account(&bob.id).unwrap().is_some());
+        let bob_hubs = store.list_hubs_for_account(&bob.id).unwrap();
+        assert_eq!(bob_hubs.len(), 1);
+        assert_eq!(bob_hubs[0].tenant_id, bob_hub);
+        assert_eq!(store.list_members(&bob_hub).unwrap().len(), 1);
+        assert!(
+            store
+                .accept_member_invite(&pending_by_alice.code, &bob.id)
+                .is_err()
+        );
+
+        // Second deletion is cleanly idempotent.
+        let again = store.delete_account(&alice.id).unwrap();
+        assert_eq!(again, DeletedAccountRecord::default());
     }
 }
