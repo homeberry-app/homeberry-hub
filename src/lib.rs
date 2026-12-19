@@ -2,8 +2,13 @@
 pub mod admin_auth;
 pub mod brand;
 pub mod schema;
+pub mod web_assets;
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::Path,
+    sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard},
+};
 
 use diesel::connection::SimpleConnection;
 use diesel::dsl::{count_star, exists, max};
@@ -18,6 +23,21 @@ pub use pairing::{PairRequest, now_seconds, random_secret};
 pub use relay::{MAX_RELAY_BYTES, RelayHead};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// Acquires a `Mutex` guard, recovering cleanly from lock poisoning instead of panicking.
+pub fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Acquires a `RwLock` read guard, recovering cleanly from lock poisoning.
+pub fn read_unpoisoned<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Acquires a `RwLock` write guard, recovering cleanly from lock poisoning.
+pub fn write_unpoisoned<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
 pub const MAX_ARCHIVE: usize = 64 * 1024 * 1024 + 35;
 pub const MAX_VAULT_BYTES: i64 = 512 * 1024 * 1024;
 pub const MAX_SNAPSHOTS: i64 = 128;

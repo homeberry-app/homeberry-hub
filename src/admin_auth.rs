@@ -1,3 +1,4 @@
+use crate::lock_unpoisoned;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -25,14 +26,14 @@ impl Default for AdminSessions {
 
 impl AdminSessions {
     pub fn check_rate_limit(&self) -> bool {
-        let mut guard = self.failures.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.failures);
         let cutoff = Instant::now() - RATE_WINDOW;
         guard.retain(|t| *t > cutoff);
         guard.len() < MAX_FAILURES_PER_WINDOW
     }
 
     pub fn record_failure(&self) {
-        let mut guard = self.failures.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.failures);
         let cutoff = Instant::now() - RATE_WINDOW;
         guard.retain(|t| *t > cutoff);
         guard.push(Instant::now());
@@ -44,7 +45,7 @@ impl AdminSessions {
         let token = hex(&raw);
         let hash = sha256_bytes(token.as_bytes());
         let now = Instant::now();
-        let mut guard = self.sessions.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.sessions);
         guard.retain(|_, exp| *exp > now);
         if guard.len() >= MAX_SESSIONS
             && let Some(oldest) = guard.iter().min_by_key(|(_, exp)| *exp).map(|(k, _)| *k)
@@ -61,7 +62,7 @@ impl AdminSessions {
         }
         let hash = sha256_bytes(token.as_bytes());
         let now = Instant::now();
-        let mut guard = self.sessions.lock().unwrap();
+        let mut guard = lock_unpoisoned(&self.sessions);
         if let Some(exp) = guard.get_mut(&hash) {
             if *exp > now {
                 *exp = now + SESSION_TTL;
@@ -74,11 +75,11 @@ impl AdminSessions {
 
     pub fn revoke(&self, token: &str) {
         let hash = sha256_bytes(token.as_bytes());
-        self.sessions.lock().unwrap().remove(&hash);
+        lock_unpoisoned(&self.sessions).remove(&hash);
     }
 
     pub fn revoke_all(&self) {
-        self.sessions.lock().unwrap().clear();
+        lock_unpoisoned(&self.sessions).clear();
     }
 }
 

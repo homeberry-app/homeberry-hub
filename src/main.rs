@@ -8,41 +8,67 @@ mod install;
 mod relay_connector;
 mod remote_access;
 mod updater;
-use homeberry_hub::{HubConfig, MAX_ARCHIVE, Result, Store};
-use std::{env, net::SocketAddr, path::Path};
+use homeberry_hub::{HubConfig, MAX_ARCHIVE, Result, Store, lock_unpoisoned, web_assets};
+use std::{env, io::Cursor, net::SocketAddr, path::Path};
 use tiny_http::{Header, Method, Request, Response, Server};
 
-fn reply(request: Request, status: u16, body: Vec<u8>, content_type: &str) {
-    reply_with_headers(request, status, body, content_type, &[]);
+fn apply_security_headers<R: std::io::Read>(
+    mut response: Response<R>,
+    status: u16,
+    content_type: &str,
+    extra_headers: &[(&str, &str)],
+) -> Response<R> {
+    response = response.with_status_code(status);
+    for (name, value) in [
+        ("Content-Type", content_type),
+        ("Cache-Control", "no-store"),
+        ("X-Content-Type-Options", "nosniff"),
+        (
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        ),
+        ("Referrer-Policy", "no-referrer"),
+    ]
+    .into_iter()
+    .chain(extra_headers.iter().copied())
+    {
+        if let Ok(header) = Header::from_bytes(name, value) {
+            response = response.with_header(header);
+        }
+    }
+    response
 }
 
-fn reply_with_headers(
+fn reply(request: Request, status: u16, body: Vec<u8>, content_type: &str) {
+    let response = apply_security_headers(Response::from_data(body), status, content_type, &[]);
+    let _ = request.respond(response);
+}
+
+fn reply_static(
     request: Request,
     status: u16,
-    body: Vec<u8>,
+    body: &'static [u8],
     content_type: &str,
     extra_headers: &[(&str, &str)],
 ) {
-    let mut response = Response::from_data(body)
-        .with_status_code(status)
-        .with_header(Header::from_bytes("Content-Type", content_type).unwrap())
-        .with_header(Header::from_bytes("Cache-Control", "no-store").unwrap())
-        .with_header(Header::from_bytes("X-Content-Type-Options", "nosniff").unwrap())
-        .with_header(Header::from_bytes("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; manifest-src 'self'; worker-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'").unwrap())
-        .with_header(Header::from_bytes("Referrer-Policy", "no-referrer").unwrap());
-    for (name, value) in extra_headers {
-        response = response.with_header(Header::from_bytes(*name, *value).unwrap());
-    }
+    let response = apply_security_headers(
+        Response::new(
+            tiny_http::StatusCode(status),
+            Vec::new(),
+            Cursor::new(body),
+            Some(body.len()),
+            None,
+        ),
+        status,
+        content_type,
+        extra_headers,
+    );
     let _ = request.respond(response);
 }
 
 fn json(request: Request, status: u16, body: serde_json::Value) {
-    reply(
-        request,
-        status,
-        serde_json::to_vec(&body).unwrap(),
-        "application/json",
-    );
+    let payload = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    reply(request, status, payload, "application/json");
 }
 
 fn handle(
@@ -113,83 +139,29 @@ fn handle(
             );
             return Ok(());
         }
-        match (request.method(), request.url()) {
-            (&Method::Get, "/api/mode") => json(request, 200, serde_json::json!({"mode": "local"})),
-            (&Method::Get, "/") => reply(
-                request,
-                200,
-                include_bytes!("../web/index.html").to_vec(),
-                "text/html; charset=utf-8",
-            ),
-            (&Method::Head, "/") => reply(request, 200, Vec::new(), "text/html; charset=utf-8"),
-            (&Method::Get, "/favicon.ico") | (&Method::Get, "/admin/favicon.svg") => reply(
-                request,
-                200,
-                include_bytes!("../web/favicon.svg").to_vec(),
-                "image/svg+xml",
-            ),
-            (&Method::Get, "/admin/app.css") => reply(
-                request,
-                200,
-                include_bytes!("../web/app.css").to_vec(),
-                "text/css; charset=utf-8",
-            ),
-            (&Method::Get, "/admin/brand-mark.svg") => reply(
-                request,
-                200,
-                include_bytes!("../web/hub-mark.svg").to_vec(),
-                "image/svg+xml",
-            ),
-            (&Method::Get, "/admin/brand.js") => reply(
-                request,
-                200,
-                include_bytes!("../web/brand.js").to_vec(),
-                "application/javascript",
-            ),
-            (&Method::Get, "/manifest.webmanifest") => reply(
-                request,
-                200,
-                include_bytes!("../web/manifest.webmanifest").to_vec(),
-                "application/manifest+json; charset=utf-8",
-            ),
-            (&Method::Get, "/sw.js") => reply_with_headers(
-                request,
-                200,
-                include_bytes!("../web/sw.js").to_vec(),
-                "text/javascript; charset=utf-8",
-                &[("Service-Worker-Allowed", "/")],
-            ),
-            (&Method::Get, "/admin/pwa.js") => reply(
-                request,
-                200,
-                include_bytes!("../web/pwa.js").to_vec(),
-                "text/javascript; charset=utf-8",
-            ),
-            (&Method::Get, "/admin/icon-192.png") => reply(
-                request,
-                200,
-                include_bytes!("../web/icon-192.png").to_vec(),
-                "image/png",
-            ),
-            (&Method::Get, "/admin/icon-512.png") => reply(
-                request,
-                200,
-                include_bytes!("../web/icon-512.png").to_vec(),
-                "image/png",
-            ),
-            (&Method::Get, "/admin/apple-touch-icon.png") => reply(
-                request,
-                200,
-                include_bytes!("../web/apple-touch-icon.png").to_vec(),
-                "image/png",
-            ),
-            (&Method::Get, "/admin/app.js") => reply(
-                request,
-                200,
-                include_bytes!("../web/app.js").to_vec(),
-                "text/javascript; charset=utf-8",
-            ),
-            _ => {
+        if matches!(request.method(), &Method::Get | &Method::Head) {
+            let url = request.url();
+            if url == "/api/mode" {
+                json(request, 200, serde_json::json!({"mode": "local"}));
+                return Ok(());
+            }
+            if let Some(asset) = web_assets::lookup(url) {
+                let body: &'static [u8] = if matches!(request.method(), &Method::Head) {
+                    &[]
+                } else {
+                    asset.bytes
+                };
+                let extra: &[(&str, &str)] = if asset.is_service_worker {
+                    &[("Service-Worker-Allowed", "/")]
+                } else {
+                    &[]
+                };
+                reply_static(request, 200, body, asset.content_type, extra);
+                return Ok(());
+            }
+        }
+        {
+            {
                 if !request
                     .headers()
                     .iter()
@@ -212,7 +184,11 @@ fn handle(
                     (&Method::Get, "/admin/update/check") => {
                         match updater::check_for_update(None) {
                             Ok(info) => json(request, 200, serde_json::to_value(info)?),
-                            Err(error) => json(request, 502, serde_json::json!({"error": error})),
+                            Err(error) => json(
+                                request,
+                                502,
+                                serde_json::json!({"error": error.to_string()}),
+                            ),
                         }
                     }
                     (&Method::Post, "/admin/update/apply") => {
@@ -229,7 +205,11 @@ fn handle(
                                 json(request, 200, serde_json::to_value(applied)?);
                                 updater::schedule_process_restart();
                             }
-                            Err(error) => json(request, 400, serde_json::json!({"error": error})),
+                            Err(error) => json(
+                                request,
+                                400,
+                                serde_json::json!({"error": error.to_string()}),
+                            ),
                         }
                     }
                     (&Method::Get, path) if path.starts_with("/admin/backups/") => {
@@ -287,7 +267,7 @@ fn handle(
                     (&Method::Post, "/admin/network/disable") => {
                         store.set_network_enabled(false)?;
                         if let Some(g) = gateway {
-                            *g.enrollments.lock().unwrap() = enrollment::Enrollments::default();
+                            *lock_unpoisoned(&g.enrollments) = enrollment::Enrollments::default();
                         }
                         events.record("warn", "admin", "Local connections disabled by admin");
                         json(request, 200, admin_status(store, directory, gateway)?);

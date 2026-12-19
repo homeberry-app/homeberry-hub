@@ -45,3 +45,15 @@ futures-util = "0.3"
 tempfile = "3"
 tokio-tungstenite = "0.29"
 tower-service = "0.3"
+
+[lints.clippy]
+inefficient_to_string = "warn"
+panic = "warn"
+redundant_clone = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

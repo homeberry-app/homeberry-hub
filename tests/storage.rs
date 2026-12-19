@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::panic)]
+
 use homeberry_hub::{Credentials, MAX_SNAPSHOTS, Store};
 
 fn vault(store: &mut Store, directory: &std::path::Path, name: &str) -> (String, Credentials) {

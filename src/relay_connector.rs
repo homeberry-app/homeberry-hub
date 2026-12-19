@@ -5,7 +5,7 @@
 //! Raw capability tokens never touch the relay server; inner Hub TLS remains pinned
 //! end-to-end between household devices and this Hub's local gateway port.
 
-use homeberry_hub::Result;
+use homeberry_hub::{Result, lock_unpoisoned};
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, ServerName, pem::PemObject},
@@ -490,7 +490,7 @@ impl RelayConnectorManager {
 
         tokio::spawn(async move {
             loop {
-                let cfg = manager.current_config.lock().unwrap().clone();
+                let cfg = lock_unpoisoned(&manager.current_config).clone();
                 let Some(cfg) = cfg else {
                     manager.active_workers.store(0, Ordering::SeqCst);
                     if reload_rx.changed().await.is_err() {
@@ -571,9 +571,9 @@ impl RelayConnectorManager {
     }
 
     pub fn status(&self) -> RelayStatus {
-        let cfg = self.current_config.lock().unwrap().clone();
+        let cfg = lock_unpoisoned(&self.current_config).clone();
         let active_workers = self.active_workers.load(Ordering::SeqCst);
-        let last_error = self.last_error.lock().unwrap().clone();
+        let last_error = lock_unpoisoned(&self.last_error).clone();
         RelayStatus {
             enabled: cfg.is_some(),
             connected: cfg.is_some() && active_workers > 0,
@@ -600,7 +600,7 @@ impl RelayConnectorManager {
         let (normalized_api, _, _, _, _) = validate_api_url(&target_api)?;
 
         // If an older relay route is active, best-effort revoke it first.
-        let prev = { self.current_config.lock().unwrap().clone() };
+        let prev = lock_unpoisoned(&self.current_config).clone();
         if let Some(prev) = prev {
             let _ = revoke_remote(&prev).await;
         }
@@ -676,16 +676,16 @@ impl RelayConnectorManager {
         write_connector_config(&self.directory, &connector_cfg)?;
         crate::remote_access::write_relay_access(&self.directory, &client_cfg)?;
 
-        *self.current_config.lock().unwrap() = Some(connector_cfg.clone());
-        *self.last_error.lock().unwrap() = None;
+        *lock_unpoisoned(&self.current_config) = Some(connector_cfg.clone());
+        *lock_unpoisoned(&self.last_error) = None;
         self.reload_tx.send_modify(|n| *n = n.wrapping_add(1));
 
         Ok(connector_cfg)
     }
 
     pub async fn disable(&self) -> Result<()> {
-        let previous = self.current_config.lock().unwrap().take();
-        *self.last_error.lock().unwrap() = None;
+        let previous = lock_unpoisoned(&self.current_config).take();
+        *lock_unpoisoned(&self.last_error) = None;
         clear_connector_config(&self.directory);
         crate::remote_access::clear_relay_access(&self.directory);
         self.reload_tx.send_modify(|n| *n = n.wrapping_add(1));
