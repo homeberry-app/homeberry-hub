@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.0] - 2026-12-23
+
+### Added
+- Strictly opt-in **Hub AI Add-on** (`src/ai_addon.rs`, `enabled: false` by default) supporting **Google Gemini**, **Anthropic Claude**, **OpenAI**, and **Local Ollama / OpenAI-compatible** LAN models with live Server-Sent Events (`text/event-stream`) streaming.
+- Authenticated device AI endpoints (`GET /v1/ai/status`, `POST /v1/ai/chat`, `GET/POST /v1/manage/ai`, `POST /v1/manage/ai/test`) and Hub admin endpoints (`POST /admin/ai`, `POST /admin/ai/test`, `POST /admin/ai/reset-usage`) over HTTPS LAN and localhost.
+- Real provider token usage tracking, model context-window reporting, and aggregate household counters in `ai-usage.json` (zero prompt or response text storage) plus `0600` symlink-safe config storage in `ai-addon.json`.
+- Cloud Hub account deletion, per-tenant quota overrides, and streaming encrypted vault exports with a shared 2 GiB quota.
+- Embedded Hub Settings UI **AI Add-on** setup card (`web/app.js`, `web/app.css`) with one-click provider presets, API key save/test, and live token usage stats.
+
+### Changed
+- Hardened async concurrency, locking, zero-copy embedded assets, OTA updater safety, and modularized cloud, gateway, relay, updater, and install modules.
+- Updated the Homeberry mark across README, macOS app icon, and embedded web assets.
+
 ## [0.3.0] - 2026-12-18
 
 ### Added
