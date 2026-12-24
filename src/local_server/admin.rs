@@ -300,6 +300,65 @@ pub(super) fn handle_admin(
                 Err(err) => json(request, 400, serde_json::json!({"error": err.to_string()})),
             }
         }
+        (&Method::Post, "/admin/ai") => {
+            if !request
+                .headers()
+                .iter()
+                .any(|h| h.field.equiv("Content-Type") && h.value.as_str() == "application/json")
+                || !request.body_length().is_some_and(|n| n <= 4096)
+            {
+                json(
+                    request,
+                    400,
+                    serde_json::json!({"error":"bounded JSON payload required"}),
+                );
+                return Ok(());
+            }
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            request.as_reader().take(4097).read_to_end(&mut bytes)?;
+            match serde_json::from_slice::<crate::ai_addon::AiAddonUpdate>(&bytes) {
+                Ok(update) => match crate::ai_addon::save_update(directory, update) {
+                    Ok(ai_status) => {
+                        events.record(
+                            "info",
+                            "ai",
+                            format!(
+                                "Hub AI Add-on updated ({}, enabled={})",
+                                ai_status.provider_label, ai_status.enabled
+                            ),
+                        );
+                        json(request, 200, admin_status(store, directory, gateway)?);
+                    }
+                    Err(err) => json(request, 400, serde_json::json!({"error": err.to_string()})),
+                },
+                Err(_) => json(
+                    request,
+                    400,
+                    serde_json::json!({"error":"invalid AI add-on payload"}),
+                ),
+            }
+        }
+        (&Method::Post, "/admin/ai/test") => {
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(crate::ai_addon::test_connection(directory)),
+                Err(err) => crate::ai_addon::AiTestResult {
+                    ok: false,
+                    provider: crate::ai_addon::AiProvider::Gemini,
+                    model: String::new(),
+                    latency_ms: 0,
+                    message: err.to_string(),
+                },
+            };
+            json(request, 200, serde_json::to_value(result)?);
+        }
+        (&Method::Post, "/admin/ai/reset-usage") => {
+            let _ = crate::ai_addon::reset_usage(directory);
+            json(request, 200, admin_status(store, directory, gateway)?);
+        }
         (&Method::Post, "/admin/password") => {
             if !request
                 .headers()

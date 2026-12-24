@@ -118,12 +118,20 @@ pub(super) async fn handle_inner(
                 || (path.starts_with("/v1/manage/devices/")
                     && (path.ends_with("/rename") || path.ends_with("/revoke")))));
     let hub_name_route = method == axum::http::Method::POST && path == "/v1/hub-name";
+    let ai_status_route =
+        method == axum::http::Method::GET && (path == "/v1/ai/status" || path == "/v1/manage/ai");
+    let ai_manage_route = method == axum::http::Method::POST
+        && (path == "/v1/manage/ai" || path == "/v1/manage/ai/test");
+    let ai_chat_route = method == axum::http::Method::POST && path == "/v1/ai/chat";
     if !pairing
         && !remote_access
         && !is_relay
         && !enrollment_admin
         && !manage_route
         && !hub_name_route
+        && !ai_status_route
+        && !ai_manage_route
+        && !ai_chat_route
         && !((method == axum::http::Method::GET || method == axum::http::Method::POST)
             && (path == "/v1/backups" || path.starts_with("/v1/backups/")))
         && !(method == axum::http::Method::POST && path == "/v1/appearance")
@@ -153,9 +161,14 @@ pub(super) async fn handle_inner(
             } else {
                 store.authorize(token.as_deref().unwrap_or(""))?
             };
-            // Drop the SQLite handle immediately for long-polling /v1/relay/wait so sleeping
-            // waiters hold zero open database connections.
-            let reusable_store = if is_relay_wait { None } else { Some(store) };
+            // Drop the SQLite handle immediately for long-polling /v1/relay/wait or streaming /v1/ai/*
+            // so waiting/streaming requests hold zero open database connections.
+            let reusable_store =
+                if is_relay_wait || ai_status_route || ai_manage_route || ai_chat_route {
+                    None
+                } else {
+                    Some(store)
+                };
             Ok((reusable_store, vault, paused))
         })
         .await;
@@ -203,11 +216,15 @@ pub(super) async fn handle_inner(
     };
     let limit = if is_relay {
         homeberry_hub::MAX_RELAY_BYTES
+    } else if ai_chat_route {
+        crate::ai_addon::MAX_AI_CHAT_BYTES
     } else if remote_access
         || pairing
         || enrollment_admin
         || manage_route
         || hub_name_route
+        || ai_status_route
+        || ai_manage_route
         || path == "/v1/appearance"
     {
         4096
@@ -323,6 +340,60 @@ pub(super) async fn handle_inner(
     };
     if is_relay_wait {
         return relay::handle_relay_wait(&service, vault, hub_is_paused, &bytes).await;
+    }
+    if ai_status_route {
+        let status = crate::ai_addon::public_status(&service.directory);
+        let mut resp =
+            axum::response::IntoResponse::into_response((StatusCode::OK, axum::Json(status)));
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
+        return resp;
+    }
+    if ai_manage_route {
+        if path == "/v1/manage/ai/test" {
+            let result = crate::ai_addon::test_connection(&service.directory).await;
+            let mut resp =
+                axum::response::IntoResponse::into_response((StatusCode::OK, axum::Json(result)));
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        }
+        let Ok(update) = serde_json::from_slice::<crate::ai_addon::AiAddonUpdate>(&bytes) else {
+            return coded_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "invalid AI config",
+            );
+        };
+        return match crate::ai_addon::save_update(&service.directory, update) {
+            Ok(status) => {
+                service.gateway.events.record(
+                    "info",
+                    "ai",
+                    format!(
+                        "Hub AI Add-on updated ({}, enabled={})",
+                        status.provider_label, status.enabled
+                    ),
+                );
+                let mut resp = axum::response::IntoResponse::into_response((
+                    StatusCode::OK,
+                    axum::Json(status),
+                ));
+                resp.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                resp
+            }
+            Err(err) => coded_error(StatusCode::BAD_REQUEST, "invalid_request", &err.to_string()),
+        };
+    }
+    if ai_chat_route {
+        return crate::ai_addon::handle_stream_chat(service.directory.clone(), bytes).await;
     }
     let ctx = routes::DeviceRouteContext {
         service: service.clone(),

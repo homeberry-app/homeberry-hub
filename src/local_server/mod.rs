@@ -77,6 +77,7 @@ pub(super) fn admin_status(
         directory,
         gateway.map(|g| g.relay_connector.status()),
     ))?;
+    status["ai_addon"] = serde_json::to_value(crate::ai_addon::public_status(directory))?;
     if let Some(ip) = install::detect_lan_ipv4() {
         status["lan_url"] = format!("https://{ip}:8789/").into();
     }

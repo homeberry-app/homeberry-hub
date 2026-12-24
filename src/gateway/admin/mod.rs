@@ -232,6 +232,15 @@ pub(super) async fn handle_lan_admin(service: Service, request: Request) -> Resp
                 None,
             );
         };
+        if method == axum::http::Method::POST && path == "/admin/ai/test" {
+            let result = crate::ai_addon::test_connection(&service.directory).await;
+            return admin_json(
+                StatusCode::OK,
+                serde_json::to_value(result).unwrap_or_default(),
+                None,
+            );
+        }
+
         let directory = service.directory.clone();
         let verified = tokio::task::spawn_blocking(move || -> Result<bool> {
             Store::open(&directory)?.verify_admin_password(&payload.password)
@@ -435,6 +444,15 @@ pub(super) async fn handle_lan_admin(service: Service, request: Request) -> Resp
         };
     }
 
+    if method == axum::http::Method::POST && path == "/admin/ai/test" {
+        let result = crate::ai_addon::test_connection(&service.directory).await;
+        return admin_json(
+            StatusCode::OK,
+            serde_json::to_value(result).unwrap_or_default(),
+            None,
+        );
+    }
+
     let directory = service.directory.clone();
     let gateway = service.gateway.clone();
     let outcome = tokio::task::spawn_blocking(move || {
@@ -464,6 +482,7 @@ async fn load_status_response(service: &Service) -> Response {
             &directory,
             Some(gateway.relay_connector.status()),
         ))?;
+        s["ai_addon"] = serde_json::to_value(crate::ai_addon::public_status(&directory))?;
         Ok(s)
     })
     .await;

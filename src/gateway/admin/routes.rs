@@ -23,6 +23,7 @@ pub(super) fn dispatch_blocking_admin(
             directory,
             Some(gateway.relay_connector.status()),
         ))?;
+        s["ai_addon"] = serde_json::to_value(crate::ai_addon::public_status(directory))?;
         Ok(s)
     };
     match (method.as_str(), path) {
@@ -211,6 +212,37 @@ pub(super) fn dispatch_blocking_admin(
                     None,
                 )),
             }
+        }
+        ("POST", "/admin/ai") => {
+            let Ok(update) = serde_json::from_slice::<crate::ai_addon::AiAddonUpdate>(body) else {
+                return Ok(admin_json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({"error": "invalid AI add-on payload"}),
+                    None,
+                ));
+            };
+            match crate::ai_addon::save_update(directory, update) {
+                Ok(ai_status) => {
+                    gateway.events.record(
+                        "info",
+                        "ai",
+                        format!(
+                            "Hub AI Add-on updated by admin ({}, enabled={})",
+                            ai_status.provider_label, ai_status.enabled
+                        ),
+                    );
+                    Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
+                }
+                Err(err) => Ok(admin_json(
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({"error": err.to_string()}),
+                    None,
+                )),
+            }
+        }
+        ("POST", "/admin/ai/reset-usage") => {
+            let _ = crate::ai_addon::reset_usage(directory);
+            Ok(admin_json(StatusCode::OK, status_json(&mut store)?, None))
         }
         ("POST", "/admin/password") => {
             #[derive(Deserialize)]
