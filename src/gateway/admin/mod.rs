@@ -453,6 +453,20 @@ pub(super) async fn handle_lan_admin(service: Service, request: Request) -> Resp
         );
     }
 
+    if method == axum::http::Method::POST && path == "/admin/ai/models" {
+        let req = if body.is_empty() {
+            crate::ai_models::AiModelsRequest::default()
+        } else {
+            serde_json::from_slice::<crate::ai_models::AiModelsRequest>(&body).unwrap_or_default()
+        };
+        let result = crate::ai_models::fetch_available_models(&service.directory, req).await;
+        return admin_json(
+            StatusCode::OK,
+            serde_json::to_value(result).unwrap_or_default(),
+            None,
+        );
+    }
+
     let directory = service.directory.clone();
     let gateway = service.gateway.clone();
     let outcome = tokio::task::spawn_blocking(move || {

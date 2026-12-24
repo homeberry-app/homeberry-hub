@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.2] - 2026-12-23
+
+### Added
+- Live AI model catalog discovery (`src/ai_models.rs`) via `POST /admin/ai/models` and `POST /v1/manage/ai/models`, querying Google Gemini (`/v1beta/models` with real `inputTokenLimit`), Anthropic Claude (`/v1/models`), OpenAI (`/v1/models`), and Local Ollama (`/v1/models` + `/api/tags` fallback).
+- Automatic self-healing model recovery on `404` / retired-model errors in both `test_connection` and `handle_stream_chat`, upgrading to the provider's live recommended model automatically.
+- Live catalog badge and **Refresh models** controls in the embedded Hub Settings AI Add-on card.
+
 ## [0.4.1] - 2026-12-23
 
 ### Changed

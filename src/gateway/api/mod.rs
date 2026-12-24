@@ -121,7 +121,9 @@ pub(super) async fn handle_inner(
     let ai_status_route =
         method == axum::http::Method::GET && (path == "/v1/ai/status" || path == "/v1/manage/ai");
     let ai_manage_route = method == axum::http::Method::POST
-        && (path == "/v1/manage/ai" || path == "/v1/manage/ai/test");
+        && (path == "/v1/manage/ai"
+            || path == "/v1/manage/ai/test"
+            || path == "/v1/manage/ai/models");
     let ai_chat_route = method == axum::http::Method::POST && path == "/v1/ai/chat";
     if !pairing
         && !remote_access
@@ -354,6 +356,22 @@ pub(super) async fn handle_inner(
     if ai_manage_route {
         if path == "/v1/manage/ai/test" {
             let result = crate::ai_addon::test_connection(&service.directory).await;
+            let mut resp =
+                axum::response::IntoResponse::into_response((StatusCode::OK, axum::Json(result)));
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        }
+        if path == "/v1/manage/ai/models" {
+            let req = if bytes.is_empty() {
+                crate::ai_models::AiModelsRequest::default()
+            } else {
+                serde_json::from_slice::<crate::ai_models::AiModelsRequest>(&bytes)
+                    .unwrap_or_default()
+            };
+            let result = crate::ai_models::fetch_available_models(&service.directory, req).await;
             let mut resp =
                 axum::response::IntoResponse::into_response((StatusCode::OK, axum::Json(result)));
             resp.headers_mut().insert(

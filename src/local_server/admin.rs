@@ -355,6 +355,37 @@ pub(super) fn handle_admin(
             };
             json(request, 200, serde_json::to_value(result)?);
         }
+        (&Method::Post, "/admin/ai/models") => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            let _ = request.as_reader().take(4096).read_to_end(&mut bytes);
+            let req = if bytes.is_empty() {
+                crate::ai_models::AiModelsRequest::default()
+            } else {
+                serde_json::from_slice::<crate::ai_models::AiModelsRequest>(&bytes)
+                    .unwrap_or_default()
+            };
+            let result = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt.block_on(crate::ai_models::fetch_available_models(directory, req)),
+                Err(err) => crate::ai_models::AiModelsResponse {
+                    provider: req.provider.unwrap_or(crate::ai_addon::AiProvider::Gemini),
+                    live: false,
+                    models: crate::ai_models::fallback_models(
+                        req.provider.unwrap_or(crate::ai_addon::AiProvider::Gemini),
+                    ),
+                    recommended_model: req
+                        .provider
+                        .unwrap_or(crate::ai_addon::AiProvider::Gemini)
+                        .default_model()
+                        .to_owned(),
+                    note: Some(err.to_string()),
+                },
+            };
+            json(request, 200, serde_json::to_value(result)?);
+        }
         (&Method::Post, "/admin/ai/reset-usage") => {
             let _ = crate::ai_addon::reset_usage(directory);
             json(request, 200, admin_status(store, directory, gateway)?);

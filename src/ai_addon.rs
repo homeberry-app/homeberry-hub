@@ -139,7 +139,7 @@ pub struct AiAddonPublicStatus {
     pub usage: AiUsageSummary,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct AiAddonUpdate {
     pub enabled: Option<bool>,
@@ -798,9 +798,60 @@ async fn send_upstream_request(
     }
 }
 
+async fn send_with_model_recovery(
+    directory: &Path,
+    client: &reqwest::Client,
+    cfg: &mut AiAddonConfig,
+    req: &AiChatRequest,
+    stream_mode: bool,
+) -> std::result::Result<(reqwest::Response, bool), (Option<u16>, String)> {
+    let first = send_upstream_request(client, cfg, req, stream_mode)
+        .await
+        .map_err(|e| (None, e.to_string()))?;
+    if first.status().is_success() {
+        return Ok((first, false));
+    }
+    let code = first.status().as_u16();
+    let detail = first.text().await.unwrap_or_default();
+    if crate::ai_models::is_model_not_found_error(code, &detail) {
+        let catalog = crate::ai_models::fetch_available_models(
+            directory,
+            crate::ai_models::AiModelsRequest {
+                provider: Some(cfg.provider),
+                api_key: cfg.api_key.clone(),
+                base_url: cfg.base_url.clone(),
+            },
+        )
+        .await;
+        if catalog.live
+            && !catalog.recommended_model.is_empty()
+            && catalog.recommended_model != effective_model(cfg)
+        {
+            cfg.model = catalog.recommended_model.clone();
+            let _ = save_update(
+                directory,
+                AiAddonUpdate {
+                    model: Some(cfg.model.clone()),
+                    ..Default::default()
+                },
+            );
+            let retry = send_upstream_request(client, cfg, req, stream_mode)
+                .await
+                .map_err(|e| (None, e.to_string()))?;
+            if retry.status().is_success() {
+                return Ok((retry, true));
+            }
+            let retry_code = retry.status().as_u16();
+            let retry_detail = retry.text().await.unwrap_or_default();
+            return Err((Some(retry_code), retry_detail));
+        }
+    }
+    Err((Some(code), detail))
+}
+
 pub async fn test_connection(directory: &Path) -> AiTestResult {
     let started = Instant::now();
-    let (cfg, _) = match load_config(directory) {
+    let (mut cfg, _) = match load_config(directory) {
         Ok(pair) => pair,
         Err(err) => {
             return AiTestResult {
@@ -812,14 +863,13 @@ pub async fn test_connection(directory: &Path) -> AiTestResult {
             };
         }
     };
-    let model = effective_model(&cfg);
     let client = match build_http_client(20) {
         Ok(c) => c,
         Err(err) => {
             return AiTestResult {
                 ok: false,
                 provider: cfg.provider,
-                model,
+                model: effective_model(&cfg),
                 latency_ms: started.elapsed().as_millis() as u64,
                 message: format!("HTTP client error: {err}"),
             };
@@ -834,38 +884,40 @@ pub async fn test_connection(directory: &Path) -> AiTestResult {
         max_tokens: Some(16),
         temperature: Some(0.0),
     };
-    match send_upstream_request(&client, &cfg, &ping, false).await {
-        Ok(resp) => {
-            let status = resp.status();
+    match send_with_model_recovery(directory, &client, &mut cfg, &ping, false).await {
+        Ok((_, upgraded)) => {
+            let model = effective_model(&cfg);
             let latency_ms = started.elapsed().as_millis() as u64;
-            if status.is_success() {
-                AiTestResult {
-                    ok: true,
-                    provider: cfg.provider,
-                    model,
-                    latency_ms,
-                    message: format!("Connected to {} ({latency_ms} ms)", cfg.provider.label()),
-                }
+            let message = if upgraded {
+                format!(
+                    "Auto-upgraded to {model} and connected to {} ({latency_ms} ms)",
+                    cfg.provider.label()
+                )
             } else {
-                let err_text = resp.text().await.unwrap_or_default();
-                let snippet: String = err_text.chars().take(180).collect();
-                AiTestResult {
-                    ok: false,
-                    provider: cfg.provider,
-                    model,
-                    latency_ms,
-                    message: format!(
-                        "{} returned HTTP {}: {snippet}",
-                        cfg.provider.label(),
-                        status.as_u16()
-                    ),
-                }
+                format!("Connected to {} ({latency_ms} ms)", cfg.provider.label())
+            };
+            AiTestResult {
+                ok: true,
+                provider: cfg.provider,
+                model,
+                latency_ms,
+                message,
             }
         }
-        Err(err) => AiTestResult {
+        Err((Some(code), detail)) => {
+            let snippet: String = detail.chars().take(180).collect();
+            AiTestResult {
+                ok: false,
+                provider: cfg.provider,
+                model: effective_model(&cfg),
+                latency_ms: started.elapsed().as_millis() as u64,
+                message: format!("{} returned HTTP {code}: {snippet}", cfg.provider.label()),
+            }
+        }
+        Err((None, err)) => AiTestResult {
             ok: false,
             provider: cfg.provider,
-            model,
+            model: effective_model(&cfg),
             latency_ms: started.elapsed().as_millis() as u64,
             message: format!("Could not reach {}: {err}", cfg.provider.label()),
         },
@@ -890,7 +942,7 @@ pub async fn handle_stream_chat(directory: PathBuf, body: Bytes) -> Response {
         )
             .into_response();
     }
-    let (cfg, _) = match load_config(&directory) {
+    let (mut cfg, _) = match load_config(&directory) {
         Ok(pair) => pair,
         Err(_) => {
             return (
@@ -922,30 +974,29 @@ pub async fn handle_stream_chat(directory: PathBuf, body: Bytes) -> Response {
         }
     };
 
-    let mut upstream = match send_upstream_request(&client, &cfg, &req, true).await {
-        Ok(resp) if resp.status().is_success() => resp,
-        Ok(resp) => {
-            let code = resp.status().as_u16();
-            let detail = resp.text().await.unwrap_or_default();
-            let snippet: String = detail.chars().take(200).collect();
-            return (
-                StatusCode::BAD_GATEWAY,
-                axum::Json(serde_json::json!({
-                    "error": format!("{} returned HTTP {code}: {snippet}", cfg.provider.label())
-                })),
-            )
-                .into_response();
-        }
-        Err(err) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                axum::Json(serde_json::json!({
-                    "error": format!("Could not reach {}: {err}", cfg.provider.label())
-                })),
-            )
-                .into_response();
-        }
-    };
+    let (mut upstream, _) =
+        match send_with_model_recovery(&directory, &client, &mut cfg, &req, true).await {
+            Ok(pair) => pair,
+            Err((Some(code), detail)) => {
+                let snippet: String = detail.chars().take(200).collect();
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    axum::Json(serde_json::json!({
+                        "error": format!("{} returned HTTP {code}: {snippet}", cfg.provider.label())
+                    })),
+                )
+                    .into_response();
+            }
+            Err((None, err)) => {
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    axum::Json(serde_json::json!({
+                        "error": format!("Could not reach {}: {err}", cfg.provider.label())
+                    })),
+                )
+                    .into_response();
+            }
+        };
 
     let provider = cfg.provider;
     let model = effective_model(&cfg);

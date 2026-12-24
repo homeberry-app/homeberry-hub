@@ -1,4 +1,5 @@
 mod ai_addon;
+mod ai_models;
 mod cloud;
 mod cloud_control;
 mod cloud_oauth;
