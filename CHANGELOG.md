@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.1] - 2026-12-23
+
+### Changed
+- Upgraded default Google Gemini model to `gemini-3.5-flash-lite` (with `gemini-3.6-flash` and `gemini-3.5-pro` presets) and transparently auto-migrated deprecated `gemini-2.5-*` saved configs.
+- Added a live Sidebar update indicator (Settings `Update` badge + clickable `Update available` card on desktop and Settings dot on mobile) that opens directly to Software Updates.
+- Bumped Service Worker cache (`homeberry-hub-shell-v2`), added `?v=2` cache-busting to Hub logo/favicon/PWA icon URLs, and stripped query strings in `web_assets::lookup` so upgraded hubs immediately show the new Homeberry mark.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added

@@ -58,7 +58,7 @@ impl AiProvider {
 
     pub fn default_model(self) -> &'static str {
         match self {
-            Self::Gemini => "gemini-2.5-flash",
+            Self::Gemini => "gemini-3.5-flash-lite",
             Self::Claude => "claude-sonnet-4-20250514",
             Self::Openai => "gpt-4.1-mini",
             Self::Ollama => "llama3.2",
@@ -265,15 +265,34 @@ fn load_env_fallback() -> Option<AiAddonConfig> {
     })
 }
 
+fn migrate_deprecated_model(provider: AiProvider, model: &str) -> String {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return provider.default_model().to_owned();
+    }
+    if provider == AiProvider::Gemini {
+        let lower = trimmed.to_ascii_lowercase();
+        if lower == "gemini-2.5-flash" || lower == "gemini-2.5-flash-lite" {
+            return "gemini-3.5-flash-lite".to_owned();
+        }
+        if lower == "gemini-2.5-pro" {
+            return "gemini-3.5-pro".to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
 pub fn load_config(directory: &Path) -> Result<(AiAddonConfig, &'static str)> {
     let path = config_path(directory);
     reject_symlink(&path)?;
     if path.exists() {
         let bytes = fs::read(&path)?;
-        let cfg: AiAddonConfig = serde_json::from_slice(&bytes)?;
+        let mut cfg: AiAddonConfig = serde_json::from_slice(&bytes)?;
+        cfg.model = migrate_deprecated_model(cfg.provider, &cfg.model);
         return Ok((cfg, "config"));
     }
-    if let Some(env_cfg) = load_env_fallback() {
+    if let Some(mut env_cfg) = load_env_fallback() {
+        env_cfg.model = migrate_deprecated_model(env_cfg.provider, &env_cfg.model);
         return Ok((env_cfg, "env"));
     }
     Ok((AiAddonConfig::default(), "none"))
@@ -465,11 +484,7 @@ pub fn save_update(directory: &Path, update: AiAddonUpdate) -> Result<AiAddonPub
         if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
             return Err("Invalid model name.".into());
         }
-        cfg.model = if trimmed.is_empty() {
-            cfg.provider.default_model().to_owned()
-        } else {
-            trimmed.to_owned()
-        };
+        cfg.model = migrate_deprecated_model(cfg.provider, trimmed);
     }
     if update.clear_api_key == Some(true) {
         cfg.api_key = None;
@@ -1048,6 +1063,7 @@ mod tests {
         assert!(saved.enabled);
         assert!(saved.configured);
         assert!(saved.has_api_key);
+        assert_eq!(saved.model, "gemini-3.5-flash-lite");
         assert_eq!(saved.api_key_hint.as_deref(), Some("AIza…1234"));
         assert!(!saved.is_local_only);
 

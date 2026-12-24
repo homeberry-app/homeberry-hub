@@ -1,6 +1,6 @@
 // Homeberry Hub PWA Service Worker — caches ONLY static app-shell assets.
 // Never caches /admin/* API responses, credentials, pairing codes, or encrypted backups.
-const SHELL_CACHE = "homeberry-hub-shell-v1";
+const SHELL_CACHE = "homeberry-hub-shell-v2";
 const SHELL_ASSETS = [
   "/",
   "/manifest.webmanifest",
@@ -8,11 +8,11 @@ const SHELL_ASSETS = [
   "/admin/app.js",
   "/admin/brand.js",
   "/admin/pwa.js",
-  "/admin/favicon.svg",
-  "/admin/brand-mark.svg",
-  "/admin/icon-192.png",
-  "/admin/icon-512.png",
-  "/admin/apple-touch-icon.png"
+  "/admin/favicon.svg?v=2",
+  "/admin/brand-mark.svg?v=2",
+  "/admin/icon-192.png?v=2",
+  "/admin/icon-512.png?v=2",
+  "/admin/apple-touch-icon.png?v=2"
 ];
 
 self.addEventListener("install", (event) => {
@@ -47,7 +47,7 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
 
   // Never cache dynamic API, auth, pairing, or backup endpoints.
-  if (!SHELL_ASSETS.includes(url.pathname)) return;
+  if (!SHELL_ASSETS.includes(url.pathname) && !SHELL_ASSETS.includes(url.pathname + url.search)) return;
 
   // Network-first for shell assets so Hub self-updates immediately serve fresh UI,
   // with cache fallback when momentarily reconnecting during a Hub restart.

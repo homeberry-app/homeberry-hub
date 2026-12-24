@@ -9,7 +9,8 @@ pub struct WebAsset {
 }
 
 pub fn lookup(path: &str) -> Option<WebAsset> {
-    let (bytes, content_type, is_service_worker): (&'static [u8], &'static str, bool) = match path {
+    let clean_path = path.split('?').next().unwrap_or(path);
+    let (bytes, content_type, is_service_worker): (&'static [u8], &'static str, bool) = match clean_path {
         "/" => (
             include_bytes!("../web/index.html"),
             "text/html; charset=utf-8",
